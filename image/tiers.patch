@@ -81,7 +81,7 @@
  def _model_dedup_key(model_id: str) -> str:
 --- a/hermes_cli/inventory.py
 +++ b/hermes_cli/inventory.py
-@@ -579,9 +579,8 @@
+@@ -676,9 +676,8 @@
      for row in rows:
          slug = row.get("slug") or ""
          if slug == "moa":
