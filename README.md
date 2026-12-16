@@ -43,6 +43,91 @@ docker compose up -d --pull never
 
 原生 Anthropic Fast 沿用 `speed=fast`。其他协议的实际传参由对应适配器决定。服务商可以拒绝、降档、忽略或另行计费。请以服务端返回和账单为准，选择档位不会赋予上游账户任何新权限。
 
+## 从 GHCR 升级、验证与回退
+
+适用于已按本仓库 `compose.yaml` 部署的单服务实例。以 root 在原项目目录用 Bash 执行。**不要重新初始化，也不要删除 `data` 或 `workspace`。** 升级会重建容器，请先保存桌面工作，避开定时任务并暂停其他写入。用 `df -h .` 确认有足够空间存放镜像、冷备和恢复副本。
+
+### 1. 备份并升级
+
+先给运行中的镜像加本地标签，再拉取新版。下载期间服务仍在线。记下打印的 `.rollback-ghcr-…` 目录。要指定版本，可把`export` 中的镜像地址换成完整版本标签或 `@sha256:…` 摘要引用。
+
+```bash
+(
+  set -euo pipefail
+  export HERMES_IMAGE=ghcr.io/jinshenganyuci/docker-hermes:latest
+  dc=(docker compose -f compose.yaml)
+  [[ $("${dc[@]}" config --images) == "$HERMES_IMAGE" ]]
+  [[ -d data && ! -L data && -d workspace && ! -L workspace && -f data/config.yaml ]]
+  cid=$("${dc[@]}" ps -q hermes)
+  [[ -n $cid ]]
+  b=$(mktemp -d ./.rollback-ghcr-XXXXXXXX)
+  echo "备份目录 $b"
+  docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$cid" > "$b/project"
+  [[ $(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$cid") == "$(pwd -P)" ]]
+  docker inspect -f '{{.Image}}' "$cid" > "$b/image-id"
+  docker image tag "$(<"$b/image-id")" "hermes-rollback:${b##*-}"
+  "${dc[@]}" pull hermes
+  trap 'docker start "$cid" >&2' EXIT
+  "${dc[@]}" stop hermes
+  [[ $(docker inspect -f '{{.State.Running}}' "$cid") == false ]]
+  cp -a compose.yaml data workspace "$b/"
+  if [[ -f .env ]]; then cp -a .env "$b/"; fi
+  touch "$b/ready"
+  trap - EXIT
+  "${dc[@]}" up -d --no-deps --force-recreate --pull never hermes
+  echo "当前选择 $HERMES_IMAGE"
+)
+```
+
+冷备失败会尝试启动原容器。只有带 `ready` 的目录可用于回退。备份包含账号、密钥和会话，请私密保存，并另做异机备份。保留本地 `hermes-rollback` 标签，回退期内不要清理镜像。
+
+### 2. 验证服务
+
+等启动完成后执行。容器应持续运行，`gateway_running` 和 `auth_required` 应为 `true`，匿名访问会话接口应返回 `401`。若自行更改了端口，请同步调整检查地址。
+
+```bash
+docker compose -f compose.yaml ps
+docker inspect -f '{{.Config.Image}} {{.Image}} restarts={{.RestartCount}}' "$(docker compose -f compose.yaml ps -q hermes)"
+curl -fsS http://127.0.0.1:9120/api/status
+curl -sS -o /dev/null -w '\n匿名会话 HTTP %{http_code}\n' http://127.0.0.1:9120/api/sessions
+```
+
+用原账号登录[面板](http://127.0.0.1:9120/)，检查历史会话、定时任务、速度菜单和「屏幕」实时画面。遇到异常，在本机查看 `docker compose -f compose.yaml logs --tail 100 hermes`，分享前请脱敏。
+
+**验证成功即可结束。** 如更改了版本选择，请按文末说明保存。只有需要回退时才执行下一节。
+
+### 3. 仅在需要时回退版本和数据
+
+新版可能迁移数据库。以下命令会将两个持久目录一起恢复到冷备时刻，升级后的写入保留在 `upgraded/`，不会自动合并。使用原来的 `compose.yaml`，不要同时修改挂载路径。按提示输入第 1 步的完整相对目录。每份备份只执行一次，遇错先检查目录状态。
+
+```bash
+(
+  set -euo pipefail
+  read -r -p '备份目录（含 ./） ' b
+  [[ $b =~ ^\./\.rollback-ghcr-[[:alnum:]]{8}$ && ! -L $b && -f $b/ready ]]
+  [[ -d data && ! -L data && -d workspace && ! -L workspace ]]
+  cmp compose.yaml "$b/compose.yaml"
+  export HERMES_IMAGE="hermes-rollback:${b##*-}"
+  project=$(<"$b/project")
+  old=$(<"$b/image-id")
+  [[ -n $project && -n $old ]]
+  dc=(docker compose -p "$project" -f compose.yaml)
+  [[ $("${dc[@]}" config --images) == "$HERMES_IMAGE" ]]
+  [[ $(docker image inspect -f '{{.Id}}' "$HERMES_IMAGE") == "$old" ]]
+  mkdir -m 700 "$b/restore" "$b/upgraded"
+  cp -a "$b/data" "$b/workspace" "$b/restore/"
+  "${dc[@]}" stop hermes
+  live=$("${dc[@]}" ps -q hermes)
+  [[ -z $live ]]
+  mv data workspace "$b/upgraded/"
+  mv "$b/restore/data" "$b/restore/workspace" .
+  "${dc[@]}" up -d --no-deps --force-recreate --pull never hermes
+  echo "回退后请保存 HERMES_IMAGE=$HERMES_IMAGE"
+)
+```
+
+**保存版本选择并重复第 2 步。** 上述 `export` 只在命令块内生效。验证通过后，将选定的 `HERMES_IMAGE=完整镜像引用` 添加或更新到项目根目录的 `.env`，保留其他配置。`data/.env` 用于应用密钥。用 `unset HERMES_IMAGE` 后执行 `docker compose -f compose.yaml config --images` 核对。使用回退标签时继续加 `--pull never`，再次升级时才拉取 GHCR。
+
 ## 构建和检查
 
 默认基底固定在已测的 v1.0.4 Desktop。Actions 会自动解析最新稳定发行版，要求同名 desktop 清单包含两个 Linux 架构。一次工作流中的各项检查使用相同的上游摘要。手工构建可以用 `--build-arg DESKTOP=...` 提供完整的版本与摘要。
