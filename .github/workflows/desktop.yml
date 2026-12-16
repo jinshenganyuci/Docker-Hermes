@@ -20,7 +20,7 @@ permissions:
 
 concurrency:
   group: desktop-${{ inputs.mode || 'release' }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   resolve:
@@ -164,16 +164,30 @@ jobs:
       - id: detect
         name: Ignore infrastructure and unrelated dependency failures
         run: |
-          for f in diagnostics/failure-{probe,amd64,arm64}/tiers-check.log; do
+          for f in diagnostics/tiers-check.log diagnostics/failure-{probe,amd64,arm64}/tiers-check.log; do
             if [[ -f "$f" && ! -L "$f" ]]; then
               tail -c 32768 "$f" > "$RUNNER_TEMP/failure.txt"
               echo 'fix=true' >> "$GITHUB_OUTPUT"
-              break
+              exit 0
             fi
           done
+          echo "No speed diagnostics. Refusing to run a repair without evidence."
+          exit 1
       - name: Read four files from the exact upstream image without starting it
         if: steps.detect.outputs.fix == 'true'
         run: python3 -I -B ci/candidate.py --desktop "$DESKTOP" --source "$RUNNER_TEMP/original"
+      - name: Exercise a real edit on a disposable reference during rehearsal
+        if: steps.detect.outputs.fix == 'true' && inputs.mode == 'repair-drill'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          ref = Path("image/tiers.patch")
+          text = ref.read_text()
+          marker = '+        return {"service_tier": "priority"}'
+          assert text.count(marker) == 1
+          ref.write_text(text.replace(marker, marker.replace('"priority"', '"wrong-during-drill"')))
+          PY
+          echo 'AssertionError: Fast must emit priority. Replace wrong-during-drill in the patched request mapping.' >> "$RUNNER_TEMP/failure.txt"
       - name: Generate a data-only patch
         if: steps.detect.outputs.fix == 'true'
         timeout-minutes: 10
@@ -226,6 +240,24 @@ jobs:
           path: candidate/
           if-no-files-found: error
           retention-days: 1
+
+  drill-result:
+    needs: [probe, suggest, retest]
+    if: "!cancelled() && inputs.mode == 'repair-drill'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require drift detection, a real candidate and two successful tests
+        env:
+          DRIFT: ${{ needs.probe.outputs.repair }}
+          CANDIDATE: ${{ needs.suggest.outputs.proposed }}
+          TESTED: ${{ needs.retest.result }}
+        run: |
+          test "$DRIFT" = true
+          test "$CANDIDATE" = true
+          test "$TESTED" = success
+          echo 'Repair rehearsal passed. No PR or release.' >> "$GITHUB_STEP_SUMMARY"
 
   review:
     needs: [resolve, retest]
