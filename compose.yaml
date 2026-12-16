@@ -1,0 +1,29 @@
+services:
+  hermes:
+    image: "${HERMES_IMAGE:-ghcr.io/jinshenganyuci/docker-hermes:latest}"
+    command: ["gateway", "run"]
+    restart: unless-stopped
+    stop_grace_period: 75s
+    shm_size: "1gb"
+    ports:
+      - "127.0.0.1:9120:9120"
+    environment:
+      TZ: Asia/Shanghai
+      HERMES_UID: "10000"
+      HERMES_GID: "10000"
+    volumes:
+      - type: bind
+        source: ./data
+        target: /opt/data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./workspace
+        target: /workspace
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

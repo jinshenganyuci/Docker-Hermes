@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!image/
+!image/install.sh
+!image/tiers.patch
+!image/before.sha256
+!image/after.sha256
+!image/test_tiers.py

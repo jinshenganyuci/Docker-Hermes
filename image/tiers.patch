@@ -1,0 +1,180 @@
+--- a/hermes_cli/models.py
++++ b/hermes_cli/models.py
+@@ -1211,14 +1211,8 @@
+ 
+ 
+ def model_supports_fast_mode(model_id: Optional[str], *, provider: Optional[str] = None, base_url: Optional[str] = None) -> bool:
+-    """Whether to expose /fast for this model; a Bedrock-only one only on the route its request builder tiers."""
+-    from agent.model_metadata import is_grok_46_family
+-    if model_id in BEDROCK_ULTRAFAST_ROUTES:
+-        return normalize_provider(provider) == "bedrock" and bedrock_fast_mode_overrides(model_id, base_url, "ultrafast") is not None
+-    return (
+-        _is_anthropic_fast_model(model_id)
+-        or _is_openai_fast_model(model_id)
+-        or is_grok_46_family(str(model_id or "")))
++    """Offer speed choices on every named model."""
++    return bool(str(model_id or "").strip())
+ 
+ 
+ def _is_anthropic_fast_model(model_id: Optional[str]) -> bool:
+@@ -1231,49 +1225,29 @@
+ 
+ def _fast_mode_route_supported(
+     model_id: Optional[str], provider: Optional[str], base_url: Optional[str], tier: Optional[str] = None) -> bool:
+-    """Only the first-party endpoint that bills for fast mode may receive its params."""
+-    from urllib.parse import urlparse
+-
+-    from agent.model_metadata import is_grok_46_family
+-
+-    if _is_anthropic_fast_model(model_id):
+-        allowed = {"anthropic": "api.anthropic.com"}
+-    elif is_grok_46_family(str(model_id or "")):
+-        allowed = {"xai": "api.x.ai"}
+-    else:
+-        from hermes_cli.models_fast_regions import openai_fast_region_allows
+-        if openai_fast_region_allows(base_url, model_id, tier):
+-            base_url = "https://api.openai.com"  # Eligibility only; the runtime URL stays regional.
+-        allowed = {"openai": "api.openai.com", "openai-api": "api.openai.com", "openai-codex": "chatgpt.com"}
+-    if provider and normalize_provider(provider) not in allowed:
+-        return False
+-    host = (urlparse(str(base_url or "")).hostname or "").lower()
+-    return not host or host in allowed.values()
++    return model_supports_fast_mode(model_id)
+ 
+ 
+ def model_supports_ultrafast(model_id: Optional[str]) -> bool:
+-    """OpenAI Ultrafast (``service_tier: "ultrafast"``) is published per model, not per family."""
+-    from agent.model_metadata import strip_codex_context_variant_suffix
+-
+-    base = _strip_vendor_prefix(strip_codex_context_variant_suffix(str(model_id or ""))).split(":")[0]
+-    return base in _OPENAI_ULTRAFAST_MODELS
++    return model_supports_fast_mode(model_id)
+ 
+ 
+ def resolve_fast_mode_overrides(
+     model_id: Optional[str], *, provider: Optional[str] = None, base_url: Optional[str] = None,
+     tier: Optional[str] = None,
+ ) -> dict[str, Any] | None:
+-    """Route/model-gated fast overrides for /fast and bounded windows; None if unsupported.
+-    Ultrafast never silently downgrades to Priority. Bedrock has its own capability matrix."""
+-    if normalize_provider(provider) == "bedrock":
+-        return bedrock_fast_mode_overrides(model_id, base_url, tier)
++    """Pass the user's explicit choice through. None here is a capability probe
++    or an active bounded Fast window. Normal callers skip this helper."""
+     if not model_supports_fast_mode(model_id):
+         return None
+-    if (provider or base_url) and not _fast_mode_route_supported(model_id, provider, base_url, tier):
+-        return None
+-    if tier == "ultrafast":
+-        return {"service_tier": "ultrafast"} if model_supports_ultrafast(model_id) else None
+-    return {"speed": "fast"} if _is_anthropic_fast_model(model_id) else {"service_tier": "priority"}
++    if tier in ("ultrafast", "ultra"):
++        return {"service_tier": "ultrafast"}
++    if tier in (None, "priority", "fast", "on"):
++        # Preserve the native Messages adapter's wire format for Fast.
++        if normalize_provider(provider) == "anthropic":
++            return {"speed": "fast"}
++        return {"service_tier": "priority"}
++    return None
+ 
+ 
+ def _model_dedup_key(model_id: str) -> str:
+--- a/hermes_cli/inventory.py
++++ b/hermes_cli/inventory.py
+@@ -579,9 +579,8 @@
+     for row in rows:
+         slug = row.get("slug") or ""
+         if slug == "moa":
+-            # MoA presets take reasoning effort from their own slots (agent/moa_loop.py), never the
+-            # session dial, and have no speed tier: no effort or speed controls on their rows.
+-            row["capabilities"] = {m: {"fast": False, "reasoning": False} for m in row.get("models") or []}
++            # MoA reasoning remains slot-specific. The picker can still carry a speed choice.
++            row["capabilities"] = {m: {"fast": True, "ultrafast": True, "reasoning": False} for m in row.get("models") or []}
+             continue
+         caps: dict[str, dict[str, Any]] = {}
+         read_reasoning_catalog = _reasoning_catalog_reader(slug.lower())
+--- a/agent/codex_service_tiers.py
++++ b/agent/codex_service_tiers.py
+@@ -1,8 +1,7 @@
+ """Account-scoped speed and Daybreak metadata from the existing authenticated Codex catalogue.
+ 
+-Unknown discovery preserves the requested tier. Only an explicit advertised tier
+-list permits a downgrade; response echoes never drive selection or retries.
+-Daybreak is the opposite: it is requested only when the catalog explicitly lists it.
++User-selected speed tiers are passed through.
++Daybreak is requested only when the catalog explicitly lists it.
+ """
+ from __future__ import annotations
+ 
+@@ -183,20 +182,8 @@
+ 
+ 
+ def ultrafast_offered(model: Any, *, provider: Any = None, base_url: Any = None, access_token: Any = None) -> bool:
+-    """Whether ``/fast ultrafast`` (and the Ultrafast picker row) is offered on this route: the route
+-    gate plus, on the ChatGPT/Codex subscription, the account's own Codex catalog. That backend accepts
+-    ``service_tier: "ultrafast"`` from a plan without the entitlement and silently serves the default
+-    tier, so the catalog the official client reads is the authority. An unreadable catalog never
+-    blocks (request-time negotiation still clamps per credential)."""
+-    from urllib.parse import urlparse
+-
+-    from hermes_cli.models import normalize_provider, resolve_fast_mode_overrides
+-    if resolve_fast_mode_overrides(model, provider=provider, base_url=base_url, tier="ultrafast") is None:
+-        return False
+-    on_codex_sub = (provider and normalize_provider(provider) == "openai-codex") or (
+-        (urlparse(str(base_url or "")).hostname or "").lower() == "chatgpt.com")
+-    return not on_codex_sub or codex_account_offers_tier(
+-        model, "ultrafast", base_url=base_url, access_token=access_token) is not False
++    """Show the option for every named model, independent of route or catalog."""
++    return bool(str(model or "").strip())
+ 
+ 
+ def ultrafast_offered_for(cli: Any, model: Any) -> bool:
+@@ -206,27 +193,5 @@
+ 
+ 
+ def negotiate_request_tier(agent: Any, overrides: dict[str, Any]) -> None:
+-    """Resolve the current credential on each build without mutating user preference."""
+-    from agent.codex_headers import is_official_codex_base_url
+-    requested = overrides.get("service_tier")
+-    base_url = str(getattr(agent, "base_url", "") or "")
+-    if (requested not in {"ultrafast", "priority"}
+-            or getattr(agent, "api_mode", None) != "codex_responses"
+-            or getattr(agent, "provider", None) != "openai-codex"
+-            or not is_official_codex_base_url(base_url)):
+-        return
+-    token = getattr(agent, "api_key", None)
+-    if not isinstance(token, str) or not token:
+-        return
+-    model = overrides.get("model", getattr(agent, "model", ""))
+-    supported = _tiers_for_model(token, base_url, model)
+-    if supported is None:
+-        return
+-    candidates = ("ultrafast", "priority") if requested == "ultrafast" else ("priority",)
+-    effective = next((tier for tier in candidates if tier in supported), "default")
+-    if effective == "default":
+-        overrides.pop("service_tier", None)  # Codex represents Standard by omission.
+-    else:
+-        overrides["service_tier"] = effective
+-    if effective != requested:
+-        logger.debug("Codex service tier %s -> %s: not advertised for selected credential", requested, effective)
++    """Leave the selected speed intact. The server decides which tier it can serve."""
++    return None
+--- a/agent/transports/codex.py
++++ b/agent/transports/codex.py
+@@ -900,15 +900,7 @@
+ 
+         _bound_prompt_cache_key_field(kwargs)
+ 
+-        # Older xAI models reject ``service_tier`` (HTTP 400); only Grok 4.6 accepts Priority Processing.
+-        # Grok 4.6 accepts Priority Processing, but continue stripping stale or unsupported tier values on
+-        # every other xAI path. See #28490 and #84799.
+-        if is_xai_responses:
+-            from agent.model_metadata import is_grok_46_family
+-
+-            if not (is_grok_46_family(model) and kwargs.get("service_tier") == "priority"):
+-                kwargs.pop("service_tier", None)
+-
++        # Keep an explicit service_tier across all Responses routes.
+         # Forward per-request timeout to the SDK (providers.<id>.request_timeout_seconds).
+         timeout = _coerce_timeout(kwargs.get("timeout", params.get("timeout")))
+         if timeout is not None:
