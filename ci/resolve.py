@@ -25,6 +25,23 @@ def targets(index):
     return entries
 
 
+def verify_images(image, entries, version, sha, base):
+    # docker save/load may produce a Docker v2 list without OCI index annotations.
+    # The labels are part of each immutable child image config on both formats.
+    for arch, child in entries.items():
+        raw = call("docker", "buildx", "imagetools", "inspect", "--format",
+                   "{{json .Image}}", image+"@"+child)
+        config = json.loads(raw)
+        if config["os"] != "linux" or config["architecture"] != arch:
+            raise ValueError("Platform mismatch")
+        expected = {"org.opencontainers.image.revision": sha,
+                    "org.opencontainers.image.version": version,
+                    "org.opencontainers.image.base.digest": base,
+                    "local.hermes.tiers": "all-v3"}
+        if not expected.items() <= config["config"]["Labels"].items():
+            raise ValueError("Image provenance mismatch")
+
+
 def stable(j):
     if j.get("draft") or j.get("prerelease") or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", j["tag_name"]):
         raise ValueError("Expected a stable vX.Y.Z release")
@@ -49,11 +66,8 @@ def main():
         try:
             manifests = [call("docker","buildx","imagetools","inspect","--raw",image+":"+t) for t in ("latest", tag)]
             top = json.loads(manifests[0])
-            targets(top)
-            labels = top.get("annotations", {})
-            if (manifests[0] == manifests[1] and
-                labels.get("org.opencontainers.image.base.digest") == digest and
-                labels.get("org.opencontainers.image.revision") == os.environ["GITHUB_SHA"]):
+            if manifests[0] == manifests[1]:
+                verify_images(image, targets(top), tag, os.environ["GITHUB_SHA"], digest)
                 build = False
         except (subprocess.SubprocessError, KeyError, ValueError):
             pass

@@ -29,13 +29,16 @@ class PolicyTests(unittest.TestCase):
         raw=json.dumps({"manifests":[{"platform":{"os":"linux","architecture":a},"digest":"sha256:"+c*64}
                          for a,c in [("amd64","a"),("arm64","b")]]}).encode()
         digest="sha256:"+resolve.hashlib.sha256(raw).hexdigest()
-        index=json.dumps(dict(json.loads(raw),annotations={"org.opencontainers.image.base.digest":digest,
-                                            "org.opencontainers.image.revision":"test"})).encode()
-        for existing,prs,want in ((index,None,"false"),(raw,[],"true"),(raw,[{"number":1}],"false")):
+        def child(arch, rev="test"):
+            return json.dumps({"os":"linux","architecture":arch,"config":{"Labels":{
+                "org.opencontainers.image.base.digest":digest, "org.opencontainers.image.revision":rev,
+                "org.opencontainers.image.version":"v1.0.4-full-r3","local.hermes.tiers":"all-v3"}}}).encode()
+        for arm,prs,want in ((child("arm64"),None,"false"),(child("arm64","old"),[],"true"),
+                             (child("amd64"),[],"true"),(child("arm64","old"),[{"number":1}],"false")):
             with TemporaryDirectory() as tmp:
                 f=Path(tmp)/"result"
                 with patch.dict(os.environ, {"GITHUB_OUTPUT":str(f)}), patch.object(resolve,"call",
-                    side_effect=[b'{"tag_name":"v1.0.4"}',raw,existing,existing,json.dumps(prs).encode()]),patch("builtins.print",wraps=print):
+                    side_effect=[b'{"tag_name":"v1.0.4"}',raw,raw,raw,child("amd64"),arm,json.dumps(prs).encode()]),patch("builtins.print",wraps=print):
                     resolve.main()
                 self.assertIn("build="+want, f.read_text().splitlines())
 

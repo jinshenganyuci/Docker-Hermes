@@ -5,7 +5,7 @@ import os
 import re
 import subprocess
 
-from resolve import targets, call
+from resolve import targets, call, verify_images
 
 
 def main():
@@ -25,21 +25,20 @@ def main():
         if "layers" not in json.loads(raw):
             raise ValueError("Expected single platform image")
         items[arch]="sha256:"+hashlib.sha256(raw).hexdigest()
-    labels={"org.opencontainers.image.source":"https://github.com/"+repo,
-            "org.opencontainers.image.revision":sha, "org.opencontainers.image.base.digest":base,
-            "org.opencontainers.image.version":version}
+    verify_images(image, items, version, sha, base)
     cmd = prefix+["create"]
-    for k,v in labels.items():
-        cmd += ["--annotation","index:"+k+"="+v]
     tags = [version, "sha-"+sha[:12], "latest"]
     for tag in tags:
         cmd += ["-t",image+":"+tag]
+    preview = json.loads(call(*(prefix+["create","--dry-run"]+[image+"@"+i for i in items.values()])))
+    if targets(preview) != items or len(preview["manifests"]) != 2:
+        raise ValueError("Manifest preview mismatch")
     subprocess.run(cmd+[image+"@"+i for i in items.values()],check=True)
     indices=[]
     for tag in tags:
         raw = call(*prefix,"inspect","--raw",image+":"+tag)
         index = json.loads(raw)
-        if targets(index)!=items or not labels.items() <= index.get("annotations",{}).items():
+        if targets(index)!=items or len(index["manifests"])!=2:
             raise ValueError("Published index mismatch")
         indices.append(hashlib.sha256(raw).hexdigest())
         print(image+":"+tag, "linux/amd64 linux/arm64", "sha256:"+indices[-1])

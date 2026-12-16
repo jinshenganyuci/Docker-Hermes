@@ -357,4 +357,8 @@ jobs:
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          python3 ci/index.py | tee -a "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          python3 ci/index.py > "$RUNNER_TEMP/published.txt"
+          test "$(wc -l < "$RUNNER_TEMP/published.txt")" -eq 3
+          cat "$RUNNER_TEMP/published.txt"
+          cat "$RUNNER_TEMP/published.txt" >> "$GITHUB_STEP_SUMMARY"
