@@ -33,14 +33,24 @@ class PolicyTests(unittest.TestCase):
             return json.dumps({"os":"linux","architecture":arch,"config":{"Labels":{
                 "org.opencontainers.image.base.digest":digest, "org.opencontainers.image.revision":rev,
                 "org.opencontainers.image.version":"v1.0.4-full-r3","local.hermes.tiers":"all-v3"}}}).encode()
+        pr={"head":{"repo":{"full_name":"Owner/Example"},"ref":"repair/v1.0.4-"+digest[7:23]+"-314-2"}}
         for arm,prs,want in ((child("arm64"),None,"false"),(child("arm64","old"),[],"true"),
-                             (child("amd64"),[],"true"),(child("arm64","old"),[{"number":1}],"false")):
+                             (child("amd64"),[],"true"),(child("arm64","old"),[pr],"false")):
             with TemporaryDirectory() as tmp:
                 f=Path(tmp)/"result"
                 with patch.dict(os.environ, {"GITHUB_OUTPUT":str(f)}), patch.object(resolve,"call",
                     side_effect=[b'{"tag_name":"v1.0.4"}',raw,raw,raw,child("amd64"),arm,json.dumps(prs).encode()]),patch("builtins.print",wraps=print):
                     resolve.main()
                 self.assertIn("build="+want, f.read_text().splitlines())
+
+    def test_repair_retry(self):
+        def item(repo, suffix):
+            return {"head":{"repo":{"full_name":repo},"ref":"repair/key"+suffix}}
+        def query(path):
+            return [item("unknown/fork","")]*100 if path.endswith("page=1") else [item("owner/example","-100-2")]
+        self.assertTrue(resolve.pending_repair(query, "Owner/Example", "key"))
+        self.assertFalse(resolve.pending_repair(lambda _: [item("a/fork",""),item("owner/example","-abc")],
+                                                "owner/example","key"))
 
     def test_candidate_limits(self):
         with TemporaryDirectory() as tmp:

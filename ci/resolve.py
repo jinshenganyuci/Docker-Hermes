@@ -42,6 +42,21 @@ def verify_images(image, entries, version, sha, base):
             raise ValueError("Image provenance mismatch")
 
 
+def pending_repair(query, repo, key):
+    # Include retries created when a previous review branch is still present.
+    pattern = re.compile(r"repair/" + re.escape(key) + r"(?:-[0-9]+-[0-9]+)?")
+    page = 1
+    while True:
+        rows = query(f"pulls?state=open&base=main&per_page=100&page={page}")
+        for pr in rows:
+            head = pr["head"]
+            if (head.get("repo") or {}).get("full_name", "").lower() == repo.lower() and pattern.fullmatch(head["ref"]):
+                return True
+        if len(rows) < 100:
+            return False
+        page += 1
+
+
 def stable(j):
     if j.get("draft") or j.get("prerelease") or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", j["tag_name"]):
         raise ValueError("Expected a stable vX.Y.Z release")
@@ -66,14 +81,15 @@ def main():
         try:
             manifests = [call("docker","buildx","imagetools","inspect","--raw",image+":"+t) for t in ("latest", tag)]
             top = json.loads(manifests[0])
-            if manifests[0] == manifests[1]:
+            if manifests[0] == manifests[1] and len(top['manifests']) == 2:
                 verify_images(image, targets(top), tag, os.environ["GITHUB_SHA"], digest)
                 build = False
         except (subprocess.SubprocessError, KeyError, ValueError):
             pass
         if build:
-            existing = json.loads(call("gh","api","repos/"+repo+"/pulls?state=open&head="+repo.split("/")[0]+":repair/"+key))
-            if existing:
+            def query(path):
+                return json.loads(call("gh", "api", "repos/"+repo+"/"+path))
+            if pending_repair(query, repo, key):
                 print("An open repair PR already tracks this exact desktop digest.")
                 build = False
     values = dict(version=version, desktop=desktop+"@"+digest, digest=digest, image=image,

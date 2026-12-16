@@ -4,6 +4,13 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
+
+if __package__:
+    from .resolve import pending_repair
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from resolve import pending_repair
 
 
 def api(path, body=None):
@@ -21,7 +28,7 @@ def main():
     if os.environ["GITHUB_REF"] != "refs/heads/main" or api("git/ref/heads/main")["object"]["sha"] != sha:
         raise SystemExit("Main changed. Run a fresh check.")
     head = "repair/" + key
-    if api("pulls?state=open&head=" + os.environ["GITHUB_REPOSITORY_OWNER"] + ":" + head):
+    if pending_repair(api, os.environ["GITHUB_REPOSITORY"], key):
         print("A repair PR is already open.")
         return
     original = api("git/commits/" + sha)["tree"]["sha"]
