@@ -81,7 +81,7 @@
  def _model_dedup_key(model_id: str) -> str:
 --- a/hermes_cli/inventory.py
 +++ b/hermes_cli/inventory.py
-@@ -579,9 +579,8 @@
+@@ -678,9 +678,8 @@
      for row in rows:
          slug = row.get("slug") or ""
          if slug == "moa":
@@ -106,7 +106,7 @@
  """
  from __future__ import annotations
  
-@@ -183,20 +182,8 @@
+@@ -333,20 +332,8 @@
  
  
  def ultrafast_offered(model: Any, *, provider: Any = None, base_url: Any = None, access_token: Any = None) -> bool:
@@ -129,7 +129,7 @@
  
  
  def ultrafast_offered_for(cli: Any, model: Any) -> bool:
-@@ -206,27 +193,5 @@
+@@ -356,27 +343,5 @@
  
  
  def negotiate_request_tier(agent: Any, overrides: dict[str, Any]) -> None:
@@ -161,7 +161,7 @@
 +    return None
 --- a/agent/transports/codex.py
 +++ b/agent/transports/codex.py
-@@ -900,15 +900,7 @@
+@@ -1050,15 +1050,7 @@
  
          _bound_prompt_cache_key_field(kwargs)
  
