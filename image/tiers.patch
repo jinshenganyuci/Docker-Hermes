@@ -1,6 +1,6 @@
 --- a/hermes_cli/models.py
 +++ b/hermes_cli/models.py
-@@ -1211,14 +1211,8 @@
+@@ -1210,14 +1210,8 @@
  
  
  def model_supports_fast_mode(model_id: Optional[str], *, provider: Optional[str] = None, base_url: Optional[str] = None) -> bool:
@@ -17,7 +17,7 @@
  
  
  def _is_anthropic_fast_model(model_id: Optional[str]) -> bool:
-@@ -1231,49 +1225,29 @@
+@@ -1230,49 +1224,29 @@
  
  def _fast_mode_route_supported(
      model_id: Optional[str], provider: Optional[str], base_url: Optional[str], tier: Optional[str] = None) -> bool:
@@ -81,7 +81,7 @@
  def _model_dedup_key(model_id: str) -> str:
 --- a/hermes_cli/inventory.py
 +++ b/hermes_cli/inventory.py
-@@ -579,9 +579,8 @@
+@@ -681,9 +681,8 @@
      for row in rows:
          slug = row.get("slug") or ""
          if slug == "moa":
@@ -106,7 +106,7 @@
  """
  from __future__ import annotations
  
-@@ -183,20 +182,8 @@
+@@ -333,20 +332,8 @@
  
  
  def ultrafast_offered(model: Any, *, provider: Any = None, base_url: Any = None, access_token: Any = None) -> bool:
@@ -129,7 +129,7 @@
  
  
  def ultrafast_offered_for(cli: Any, model: Any) -> bool:
-@@ -206,27 +193,5 @@
+@@ -356,27 +343,5 @@
  
  
  def negotiate_request_tier(agent: Any, overrides: dict[str, Any]) -> None:
@@ -161,7 +161,7 @@
 +    return None
 --- a/agent/transports/codex.py
 +++ b/agent/transports/codex.py
-@@ -900,15 +900,7 @@
+@@ -1051,15 +1051,7 @@
  
          _bound_prompt_cache_key_field(kwargs)
  
