@@ -2,6 +2,8 @@
 **/.env*
 /data/
 /workspace/
+/wechat-native-private/
+*.sqlite*
 /portable/
 /.rollback*
 /.stage*

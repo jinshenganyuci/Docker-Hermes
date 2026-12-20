@@ -2,6 +2,10 @@
 
 适用于 Linux 上的 Docker Engine 和 Docker Compose v2。以下命令在同一个 Bash 会话中以 root 执行。镜像包含 Gateway、Webapp、定时调度器、内置三档速度补丁及 TigerVNC / Xfce。模型 API、消息渠道等第三方服务的凭据需自行配置。
 
+## 可选的 WeChat Native
+
+常规部署无需下载扩展。已安装的用户升级前请先核对[兼容性和回滚步骤](../extensions/wechat-native/README.md)，同时备份同目录下的私有配对数据和事件账本。基础 Compose 命令不会加载扩展，重新创建容器会停用相应挂载。
+
 ## 全新安装
 
 把仓库中的 `compose.yaml` 和 `scripts/init.sh` 复制到专用目录，保留 `scripts/` 层级。后续命令均在包含 `compose.yaml` 的目录执行。将运行数据与源码工作区分开，便于升级和备份。

@@ -1,0 +1,91 @@
+"""The phone side of the platform. All agent turns belong to the Hermes gateway."""
+import logging
+import os
+import re
+import threading
+from .access import Access, AccessError
+from .activation import enabled, pairing
+from .favorites import is_command as is_favorite_command
+from .phone import PhoneError
+from .outbound import Spool
+from .profiles import Profiles
+from .pump import Pump
+
+logger = logging.getLogger("wechat_native")
+_COMMAND_REFERENCES = re.compile(r"^(?:@(?:image|file|url):[^\n]+\n?)+", flags=re.IGNORECASE)
+_VOICE_COMMAND = re.compile(r"^/voice(?:@[^\s]*)?(?=\s|$)", flags=re.IGNORECASE)
+_VOICE_REPLY = "WeChat Native 只用文字回复。你仍可以发送语音，微信会尝试转成文字。"
+
+
+def config():
+    if not enabled():
+        raise AccessError("WeChat Native 未启用")
+    try:
+        return pairing()
+    except (KeyError, OSError, ValueError, RuntimeError, PhoneError):
+        raise AccessError("请检查 default 主智能体和设备配对配置") from None
+
+
+class Service:
+    def __init__(self):
+        home, self.root, self.phone = config()
+        self.profiles = Profiles(home, binding=self.phone.binding, state=self.root)
+        self.spool = Spool(self.root)
+        self.access = Access(self.root / "grants.sqlite", self.phone, self.profiles)
+        self.owner_dm_only = os.environ.get("WN_LIVE_SCOPE") != "authorized"
+        self.pump = None
+
+    def route(self, event):
+        return self.access.route(event, owner_dm_only=self.owner_dm_only)
+
+    def receive(self, event, token, dispatch):
+        if not token or self.route(event) != token:
+            return None
+        data = event["data"]
+        if (data["kind"] == "text"
+                and _VOICE_COMMAND.match(_COMMAND_REFERENCES.sub("", data["text"].lstrip()).lstrip())):
+            return _VOICE_REPLY
+        if is_favorite_command(event):
+            # Dispatch through the async adapter. A phone query must never
+            # hold the Pump's lock or delay another conversation.
+            return dispatch(event, token)
+        command = self.access.command(event, token)
+        if command is not None:
+            return command or None
+        return dispatch(event, token)
+
+    def state(self):
+        state = self.access.state()
+        try:
+            info = self.phone.status()
+            online = info.get("hook") == "ready" and info.get("service") == "ready"
+        except PhoneError:
+            online = False
+        return {**state, "online": online, "owner_dm_only": self.owner_dm_only}
+
+    def run(self, stop, dispatch):
+        def reconcile():
+            while not stop.is_set():
+                try:
+                    self.access.sync()
+                except AccessError:
+                    logger.warning("permission_sync_pending")
+                stop.wait(30)
+
+        monitor = threading.Thread(target=reconcile, daemon=True, name="wn-grants")
+        monitor.start()
+        try:
+            self.spool.sweep()
+            pump = Pump(self.root / "events.sqlite", self.phone, self.route,
+                        lambda event, token: self.receive(event, token, dispatch),
+                        cleanup_media=self.spool.discard)
+            self.pump = pump
+            try:
+                pump.run(stop)
+            finally:
+                self.pump = None
+                pump.close()
+        except Exception as exc:
+            logger.error("consumer stopped (%s)", type(exc).__name__)
+        finally:
+            stop.set()
