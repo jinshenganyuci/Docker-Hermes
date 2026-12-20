@@ -177,6 +177,14 @@ class Access:
             with db:
                 db.execute('DELETE FROM wx_pending WHERE scope=?', (self.scope,))
 
+    def restore_people(self):
+        # An alternate Hermes may have installed its own approved sender list.
+        with self._db(write=True) as db:
+            self._admin(db)
+            with db:
+                db.execute('INSERT OR IGNORE INTO wx_pending VALUES (?)', (self.scope,))
+            self._sync(db)
+
     def sync(self):
         """Recover interrupted PUTs by publishing only confirmed, still-active grants."""
         with self._db(write=True) as db:

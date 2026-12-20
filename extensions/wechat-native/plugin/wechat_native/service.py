@@ -3,6 +3,8 @@ import logging
 import os
 import re
 import threading
+import time
+from . import pairing_manager as manager
 from .access import Access, AccessError
 from .activation import enabled, pairing
 from .favorites import is_command as is_favorite_command
@@ -67,8 +69,21 @@ class Service:
     def run(self, stop, dispatch):
         from .dispatch import reconcile_pending
 
+        rec = getattr(self.phone, 'enrollment', None)
+
         def reconcile():
+            refresh_at = 0
             while not stop.is_set():
+                if rec and not self.phone._active():
+                    stop.set()
+                    return
+                if rec and time.monotonic() >= refresh_at:
+                    try:
+                        self.phone.refresh_certificate()
+                        refresh_at = time.monotonic() + 12 * 3600
+                    except Exception:
+                        refresh_at = time.monotonic() + 600
+                        logger.warning('certificate_refresh_pending')
                 try:
                     self.access.sync()
                 except AccessError:
@@ -79,6 +94,11 @@ class Service:
                     logger.warning("delivery_reconcile_pending (%s)", type(exc).__name__)
                 stop.wait(30)
 
+        if rec:
+            try:
+                self.access.restore_people()
+            except AccessError:
+                logger.warning('permission_sync_pending')
         monitor = threading.Thread(target=reconcile, daemon=True, name="wn-grants")
         monitor.start()
         try:
@@ -88,6 +108,8 @@ class Service:
                         cleanup_media=self.spool.discard)
             self.pump = pump
             try:
+                if rec:
+                    pump.on_ready = lambda: manager.online(rec)
                 pump.run(stop)
             finally:
                 self.pump = None
@@ -96,3 +118,5 @@ class Service:
             logger.error("consumer stopped (%s)", type(exc).__name__)
         finally:
             stop.set()
+            if rec:
+                manager.offline(rec)

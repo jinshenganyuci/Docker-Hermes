@@ -100,32 +100,48 @@ class NativeAdapter(BasePlatformAdapter):
         """A primary bot with native per-person routes. Never use the launch
         profile as a fallback for a missing or not yet hosted friend."""
         from gateway.session_authorities import authority_for_home
+
         runner = self.gateway_runner
         data = ticket.event["data"]
         sender = data["sender_id"]
         profile = ticket.profile
-        home = self.service.profiles.path(profile)
+        if (profile == "default") != ticket.owner:
+            raise AccessError("智能体归属校验失败")
         async with self._routing:
-            if not runner.config.multiplex_profiles:
+            multiplexed = bool(runner.config.multiplex_profiles)
+            if not multiplexed and not ticket.owner:
                 raise AccessError("Hermes 多智能体路由未启用")
-            if authority_for_home(runner, home) is None:
-                await runner.reconcile_served_profiles(reason="wechat_native")
+            home = self.service.profiles.path(profile)
+            if multiplexed:
+                if authority_for_home(runner, home) is None:
+                    await runner.reconcile_served_profiles(reason="wechat_native")
+            else:
+                from hermes_constants import get_default_hermes_root, get_process_hermes_home
+
+                # Standalone ingress uses the launch authority and leaves
+                # source.profile unset. Only the verified owner may use it.
+                if home != get_default_hermes_root() or home != get_process_hermes_home():
+                    raise AccessError("智能体归属校验失败")
             if authority_for_home(runner, home) is None:
                 raise AccessError("智能体尚未就绪")
-            # Only replace the route this adapter owns. Native admission will
-            # check the same match a second time before executing the turn.
-            route_name = "wechat_native:" + hashlib.sha256(sender.encode()).hexdigest()
-            routes = [r for r in runner.config.profile_routes if r.name != route_name]
-            if profile != "default":
-                routes.append(ProfileRoute(name=route_name, platform=self.platform.value,
-                                           user_id=sender, profile=profile))
-            runner.config.profile_routes = sorted(routes, key=lambda r: r.specificity, reverse=True)
+            if multiplexed:
+                # Only replace the route this adapter owns. Native admission
+                # checks the route again before executing the turn.
+                route_name = "wechat_native:" + hashlib.sha256(sender.encode()).hexdigest()
+                routes = [r for r in runner.config.profile_routes if r.name != route_name]
+                if profile != "default":
+                    routes.append(ProfileRoute(name=route_name, platform=self.platform.value,
+                                               user_id=sender, profile=profile))
+                runner.config.profile_routes = sorted(routes, key=lambda r: r.specificity, reverse=True)
             source = self.build_source(chat_id=ticket.chat, user_id=sender,
                 chat_type="dm" if data["conversation"]["type"] == "contact" else "group",
                 message_id=ticket.event["event_id"], thread_id=ticket.thread, role_authorized=True)
             identity = self._canonicalize(source)
-            if (not identity or not identity.multiplexed or identity.runtime_home != home
-                    or identity.runtime_profile != profile or not ticket.matches(source)):
+            if (not identity or identity.multiplexed != multiplexed or identity.runtime_home != home
+                    or identity.runtime_profile != profile or not ticket.matches(source)
+                    or (not multiplexed and (identity.authorization_home != home
+                                             or identity.transport_profile != "default"
+                                             or source.profile is not None))):
                 raise AccessError("智能体归属校验失败")
             return source
 

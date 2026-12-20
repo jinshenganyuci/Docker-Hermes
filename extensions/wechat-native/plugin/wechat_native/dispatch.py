@@ -19,6 +19,7 @@ import time
 from typing import Callable
 
 from .access import AccessError, _person
+from . import pairing_manager as manager
 from .outbound import Unsendable
 from .outbox import prepare_parts
 from .phone import PhoneError, _action_id
@@ -50,11 +51,14 @@ def owner_id(service) -> str:
     from hermes_constants import get_hermes_home, get_process_hermes_home
 
     try:
+        rec = manager.current()
+        if rec and (not rec['enabled'] or getattr(service.phone, 'enrollment', None) != rec):
+            raise AccessError(_DENIED)
         owner_home = service.profiles.root
         if (is_delegated_child_context() or get_hermes_home() != owner_home
                 or get_process_hermes_home() != owner_home or owner_home != Path(os.environ["WN_OWNER_HOME"])
                 or bound_session_env("HERMES_SESSION_PROFILE") not in ("", "default")
-                or service.root != Path(os.environ["WN_STATE"]) or not _private_dir(service.root)
+                or service.root != (rec['state'] if rec else Path(os.environ['WN_STATE'])) or not _private_dir(service.root)
                 or service.access.path != service.root / "grants.sqlite"
                 or service.access.phone is not service.phone):
             raise AccessError(_DENIED)
@@ -76,7 +80,10 @@ def owner_id(service) -> str:
 
 def _secret():
     try:
-        device = Path(os.environ["WN_DEVICE"])
+        rec = manager.current()
+        if rec and not rec['enabled']:
+            raise AccessError(_DENIED)
+        device = rec['device'] if rec else Path(os.environ['WN_DEVICE'])
         if not _private_dir(device):
             raise AccessError(_DENIED)
         fd = os.open(device / "delivery.key", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)

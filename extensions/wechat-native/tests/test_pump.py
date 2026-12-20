@@ -684,6 +684,30 @@ class PumpTests(unittest.TestCase):
         self.reply.assert_called_once()
         self.assertEqual(len(self.phone.posts), 1)
 
+    def test_handoff_skips_peer_ack_but_not_unread_messages_and_marks_ready_once(self):
+        self.phone.add()  # history before enrollment
+        self.phone.add()  # another instance accepted this event
+        unread = self.phone.add()
+        self.phone.enrollment = {"cursor": 2}
+        self.phone.ack_lost = True
+        ready = self.pump.on_ready = Mock()
+        with self.assertRaises(PhoneError):
+            self.pump.step()
+        ready.assert_not_called()
+        self.phone.ack_lost = False
+        self.pump.step()
+        self.pump.step()
+        ready.assert_called_once_with()
+        self.reply.assert_called_once_with(unread, "grant-1")
+        self.assertEqual(self.phone.pages, [2, 3, 3])
+        self.assertEqual(self.phone.acks, [3, 3])
+        self.pump.close()
+        self.phone.enrollment = {"cursor": 1}
+        self.open()
+        self.pump.step()
+        self.assertEqual(self.phone.pages[-1], 3)
+        self.assertEqual(len(self.phone.posts), 1)
+
     def test_cursor_includes_non_messages_and_deduplicates(self):
         self.phone.limit = 2
         self.phone.add("action.changed")

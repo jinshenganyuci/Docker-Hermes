@@ -13,12 +13,29 @@ EXPECTED = {
 COMPONENT = "WechatNative.tsx"
 ROUTINE_FILES = ("WechatRoutine.tsx", "wechat-routes.ts")
 IMPORT = "import WechatNative from './WechatNative'"
-INDEX_IMPORT = "import WechatNative, { needsWechatNativeSetup, WechatNativeSetup } from './WechatNative'"
+INDEX_IMPORT = "import WechatNative, { useWechatNativeSetup } from './WechatNative'"
 NATIVE_GUARD = "platform.id !== 'wechat_native' && "
 MARKER = "<PlatformHint platform={platform} />"
 PANEL = "{platform.id === 'wechat_native' && <WechatNative />}"
-CLASSIC_SETUP = ('          {needsWechatNativeSetup(platforms, scopeProfile) && '
-                 '<WechatNativeSetup className="mx-3 my-2" />}\n')
+CLASSIC_SETUP = '          {wechatSetup}\n'
+MANAGED_TOGGLES = {
+    "index.tsx": (
+        ('  const [platforms, setPlatforms] = useState<MessagingPlatformInfo[] | null>(null)',
+         '  const [platforms, setPlatforms] = useState<MessagingPlatformInfo[] | null>(null)\n'
+         '  const wechatSetup = useWechatNativeSetup(platforms, scopeProfile, "mx-3 my-2")'),
+        ('          setPlatforms(result.platforms)',
+         '          setPlatforms(result.platforms.map(p => p.id === "wechat_native" ? { ...p, name: "WeChat Native" } : p))'),
+        (
+        '  if (!platform) {\n    return null\n  }\n\n  return (\n    <PlatformActionBar',
+        "  if (!platform || platform.id === 'wechat_native') {\n    return null\n  }\n\n  return (\n    <PlatformActionBar",
+    ),),
+    "sheets.tsx": (
+        ('            ) : (\n              <div className="msg-sheet-card msg-toggle-card">',
+         "            ) : platform.id !== 'wechat_native' ? (\n              <div className=\"msg-sheet-card msg-toggle-card\">"),
+        ('              </div>\n            )}\n\n            {platform.disabled_by_relay',
+         '              </div>\n            ) : null}\n\n            {platform.disabled_by_relay'),
+    ),
+}
 
 # PlatformAvatar uses the brand color on platform cards. PlatformSourceGlyph
 # inherits the sidebar's grey, so opt in to color only for the native adapter.
@@ -30,10 +47,10 @@ VIEWS = {
         (
             ("import { CatalogSheet, MessagingPortalSkeleton, PlatformSheet } from './sheets'",
              "import { CatalogSheet, MessagingPortalSkeleton, PlatformSheet } from './sheets'\n"
-             "import { needsWechatNativeSetup, WechatNativeSetup } from './WechatNative'"),
+             "import { useWechatNativeSetup } from './WechatNative'"),
             ("  const scopeKey = profileScopeKey(scopeProfile)",
              "  const scopeKey = profileScopeKey(scopeProfile)\n"
-             "  const wechatSetup = needsWechatNativeSetup(platforms, scopeProfile) ? <WechatNativeSetup /> : null"),
+             "  const wechatSetup = useWechatNativeSetup(platforms, scopeProfile)"),
             ("            restartNotice={restartNotice}\n          />",
              "            restartNotice={restartNotice || wechatSetup ? <>{restartNotice}{wechatSetup}</> : null}\n          />"),
         ),
@@ -194,6 +211,8 @@ def patch(name: str, original: bytes) -> bytes:
     lines = clean.splitlines(keepends=True)
     clean = "".join(line for line in lines if line.strip() != PANEL)
     clean = clean.replace(NATIVE_GUARD, "")
+    for before, after in MANAGED_TOGGLES[name]:
+        clean = clean.replace(after, before, 1)
     if hashlib.sha256(clean.encode()).hexdigest() != EXPECTED[name]:
         raise SystemExit(f"Unsupported Hermes source in {name}. Check the messaging views before installing.")
     if clean.count(MARKER) != 1 or clean.count("import './messaging.css'") != 1:
@@ -216,6 +235,10 @@ def patch(name: str, original: bytes) -> bytes:
                                    '{' + NATIVE_GUARD + '!platform.relay_exclusive && (\n        <DirectSetupSections')
     if modified.count(PANEL) != 1 or NATIVE_GUARD not in modified:
         raise SystemExit("Unrecognized setup section")
+    for before, after in MANAGED_TOGGLES[name]:
+        if modified.count(before) != 1:
+            raise SystemExit(f"Missing or ambiguous platform switch in {name}")
+        modified = modified.replace(before, after, 1)
     if text not in (modified, clean):
         raise SystemExit(f"Partial or ambiguous previous installation in {name}")
     return modified.encode()

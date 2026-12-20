@@ -117,6 +117,8 @@ class Pump:
         self.scope = _digest("wechat_native", self.binding)
         self._guard = threading.Lock()
         self._writer: int | None = None
+        self._initial = True
+        self.on_ready = None
         self._pending: dict[int, Future[None]] = {}
         self._wake = threading.Event()
         self._closed = threading.Event()
@@ -191,6 +193,15 @@ class Pump:
         if self._writer is not None:
             os.close(self._writer)
             self._writer = None
+
+    def _handoff(self):
+        # Only the exclusive writer can advance a cursor. Ignore messages owned
+        # by the other console without erasing receipts or moving an ACK back.
+        rec = getattr(self.phone, 'enrollment', None)
+        if isinstance(rec, dict) and rec.get('cursor', 0) > 0:
+            with self.db:
+                self.db.execute('UPDATE wn_cursor SET pos=max(pos, ?) WHERE scope=?',
+                                (rec['cursor'], self.scope))
 
     def _cursor(self):
         return self.db.execute("SELECT pos,acked FROM wn_cursor WHERE scope=?", (self.scope,)).fetchone()
@@ -528,9 +539,15 @@ class Pump:
                 raise PhoneError(409, "binding_mismatch")
             self._claim_writer()
             try:
+                if self._initial:
+                    self._handoff()
+                    self._initial = False
                 self._reap()
                 try:
                     more = self._receive()
+                    if self.on_ready:
+                        self.on_ready()
+                        self.on_ready = None
                 except PhoneError:
                     # A stale page cursor or missing ACK does not erase in-flight
                     # lookups. The key endpoint independently checks the binding.
