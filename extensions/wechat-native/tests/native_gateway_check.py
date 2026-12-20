@@ -1,0 +1,764 @@
+"""Run inside a disposable Docker-Hermes container with --network none.
+
+Use a fresh home and the actual adapter, pump, gateway, profile stores and agent.
+Only the handset and the OpenAI-compatible upstream are simulated.
+"""
+import asyncio
+import base64
+from contextlib import chdir, closing, contextmanager
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import wave
+from types import SimpleNamespace
+from typing import NamedTuple
+from unittest.mock import patch
+
+
+MODELS = {"admin": "fixture-owner", "alice": "fixture-friend"}
+MARKER = re.compile(r"WXCHECK_[A-Z]+_[0-9]+")
+KEY_ENV = "HERMES_CUSTOM_FIXTURE_API_KEY"
+PLATFORM = "wechat_native"
+CAPTION = "\n\n".join(f"第{n}段 " + "图文测试。" * 200 for n in (1, 2))
+FAVORITES_TOOL = "wechat_favorites"
+FAVORITES_QUERY = "查一下微信收藏里关于 FAVORITES_QUERY 的内容"
+FAVORITES_WRITE = "帮我收藏到微信：FAVORITES_WRITE"
+FAVORITES_CASES = {
+    FAVORITES_QUERY: ("query", {"action": "search", "q": "FAVORITES_QUERY"}, "FAVORITES_RESULT", "FAVORITES_QUERY_OK"),
+    FAVORITES_WRITE: ("write", {"action": "add_text", "text": "FAVORITES_WRITE"}, "322", "FAVORITES_WRITE_OK"),
+}
+
+
+class Attachment(NamedTuple):
+    path: Path
+    kind: str
+    mime: str
+    payload: bytes
+
+    @property
+    def sha256(self):
+        return hashlib.sha256(self.payload).hexdigest()
+
+
+def fixtures(home):
+    from test_inbound import picture
+
+    images = home / "cache/images"
+    with tempfile.TemporaryDirectory() as raw:
+        mp4, wav = (Path(raw) / name for name in ("sample.mp4", "tone.wav"))
+        ffmpeg = [shutil.which("ffmpeg") or "/usr/local/bin/ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                  "-filter_threads", "1", "-f", "lavfi", "-i"]
+        subprocess.run([*ffmpeg, "color=blue:size=96x96:duration=1:rate=10", "-c:v", "libx264",
+                        "-threads", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(mp4)],
+                       check=True, timeout=15)
+        # An explicit audio attachment stays a document, even with a voice directive.
+        with wave.open(str(wav), "wb") as sample:
+            sample.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            sample.writeframes(b"\x00\xff" * 160)
+        video, tone = mp4.read_bytes(), wav.read_bytes()
+    return {
+        "video": Attachment(home / "cache/videos/test.mp4", "video", "video/mp4", video),
+        "tone": Attachment(home / "cache/audio/tone.wav", "file", "audio/wav", tone),
+        "jpeg": Attachment(images / "示例 1.jpg", "image", "image/jpeg", picture("JPEG")),
+        "png": Attachment(images / "示例 2.png", "image", "image/png", picture("PNG")),
+        "gif": Attachment(images / "动画 #3.gif", "native_gif", "image/gif", picture("GIF", True)),
+        "binary": Attachment(home / "cache/documents/图表 #5 + 批次.bin", "file", "application/octet-stream",
+                             bytes(range(256)) * 17),
+        "file": Attachment(home / "cache/documents/报价 #4 & 明细 +.txt", "file", "application/octet-stream",
+                           "四月总额为 1789 元。\n备注为小批量试制。".encode()),
+    }
+
+
+@contextmanager
+def model_endpoint(key, media):
+    calls = []
+    replies = {
+        "NATIVE_VIDEO": f"MEDIA:{media['video'].path}",
+        "NATIVE_AUDIO_FILE": f"[[audio_as_voice]]\nMEDIA:{media['tone'].path}",
+        "NATIVE_QUOTE": CAPTION,
+        "NATIVE_TRANSCRIPT": "语音转写完成",
+        "MEDIA_MIXED": "\n".join([CAPTION, *(f"MEDIA:{media[k].path}" for k in ("gif", "png", "file"))]),
+        "MEDIA_ONLY": f"MEDIA:{media['jpeg'].path}",
+        "MEDIA_BINARY": f"MEDIA:{media['binary'].path}",
+        "MEDIA_FORBIDDEN": f"MEDIA:{media['file'].path}",
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def respond(self, data, *, stream=False):
+            if stream:
+                chunk = {**data, "object": "chat.completion.chunk"}
+                choice = chunk["choices"][0]
+                choice["delta"] = choice.pop("message")
+                for index, call in enumerate(choice["delta"].get("tool_calls", [])):
+                    call["index"] = index
+                body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+            else:
+                body = json.dumps(data).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path != "/v1/models":
+                return self.send_error(404)
+            self.respond({"object": "list", "data": [
+                {"id": name, "object": "model", "owned_by": "local", "context_length": 65536}
+                for name in MODELS.values()
+            ]})
+
+        def do_POST(self):
+            size = int(self.headers.get("Content-Length", 0))
+            if self.path != "/v1/chat/completions" or not 0 < size <= 2_000_000:
+                return self.send_error(400)
+            data = json.loads(self.rfile.read(size))
+            model = data.get("model")
+            if self.headers.get("Authorization") != "Bearer " + key:
+                return self.send_error(401, "Synthetic shared key missing")
+            messages = data["messages"]
+            users = [m.get("content") for m in messages if m.get("role") == "user"]
+            markers = MARKER.findall("\n".join(map(str, users)))
+            # Hermes also calls the same provider to title new sessions.
+            # Count turns separately while checking credentials for both.
+            # Both profiles use the same synthetic credential by design. Their
+            # independent memory and model settings identify the actual route.
+            owners = [person for person in MODELS if any(
+                f"PRIVATE_MEMORY_{person}" in str(m.get("content")) for m in messages)]
+            if len(owners) > 1:
+                return self.send_error(400, "Private profile memories were combined")
+            sender = owners[0] if owners else None
+            primary = sender is not None
+            tools = frozenset(t["function"]["name"] for t in (data.get("tools") or [])
+                              if t.get("type") == "function")
+            if not primary:
+                print("auxiliary request", model, sender, [m.get("role") for m in messages], flush=True)
+            else:
+                calls.append((model, sender, markers, str(messages), tools,
+                              data.get("service_tier"), users[-1]))
+            if model not in MODELS.values() or (primary and model != MODELS[sender]):
+                return self.send_error(400, "Wrong model for the active profile")
+            reply = f"{model} received {markers[-1]}" if markers else "auxiliary response"
+            if primary:
+                reply = next((value for trigger, value in replies.items() if trigger in str(users[-1])), reply)
+            choice = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": reply}}
+            if primary and (favorite := next((case for prompt, case in FAVORITES_CASES.items()
+                                              if str(users[-1]).endswith(prompt)), None)):
+                operation, arguments, expected, success = favorite
+                call_id = "call_favorites_" + operation
+                tool_results = [str(m.get("content")) for m in messages
+                                if m.get("role") == "tool" and m.get("tool_call_id") == call_id]
+                if tool_results:
+                    result = tool_results[-1]
+                    valid = expected in result and (operation != "write" or "synced" in result)
+                    choice["message"]["content"] = (success + f"\nMEDIA:{media['file'].path}"
+                                                    if valid and operation == "query" else
+                                                    success if valid else "FAVORITES_BAD_TOOL_RESULT")
+                elif FAVORITES_TOOL in tools or ("tool_call" in tools and "wechat_favorites" in str(users[-1])):
+                    # Hermes may expose plugin tools via its native deferral bridge.
+                    name = FAVORITES_TOOL if FAVORITES_TOOL in tools else "tool_call"
+                    modeled_args = (arguments if name == FAVORITES_TOOL else
+                                    {"calls": [{"name": FAVORITES_TOOL, "arguments": arguments}]})
+                    choice["finish_reason"] = "tool_calls"
+                    choice["message"].update(content=None, tool_calls=[{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(modeled_args)},
+                    }])
+                else:
+                    choice["message"]["content"] = "FAVORITES_DENIED"
+            self.respond({"id": "chatcmpl-local", "object": "chat.completion", "model": model,
+                          "created": int(time.time()), "choices": [choice],
+                          "usage": {"prompt_tokens": 50, "completion_tokens": 8, "total_tokens": 58}},
+                         stream=data.get("stream", False))
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/v1", calls
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def configure(home, url, person, key):
+    from hermes_cli.config import atomic_config_write, read_user_config_raw
+    from hermes_cli.profile_env import load_env_file
+
+    path = home / "config.yaml"
+    if person == "admin":
+        cfg = {
+            "gateway": {"multiplex_profiles": True},
+            "approvals": {"destructive_slash_confirm": True},
+            "toolsets": [], "platform_toolsets": {PLATFORM: ["memory", "skills"], "cli": []},
+            "agent": {"service_tier": "priority", "image_input_mode": "auto"},
+            "plugins": {"enabled": [], "auto_apply": False}, "mcp_servers": {},
+            "memory": {"provider": "", "memory_enabled": True, "user_profile_enabled": True},
+            "display": {"platforms": {PLATFORM: {"streaming": False, "tool_progress": "off",
+                                                  "interim_assistant_messages": False}}},
+            "model": {"provider": "custom:fixture", "default": MODELS[person],
+                      "context_length": 65536, "streaming": False},
+            "providers": {"fixture": {"base_url": url, "key_env": KEY_ENV,
+                                      "transport": "chat_completions",
+                                      "models": {MODELS["admin"]: {"supports_vision": True}}}},
+        }
+    else:
+        # /授权 used Hermes' native profile creation. Verify model, speed and
+        # shared credentials before adding a per-profile test override. The
+        # fixture never supplies the new profile with a credential of its own.
+        assert load_env_file(home / ".env").get(KEY_ENV) == key
+        assert not (home / "auth.json").exists()
+        cfg = read_user_config_raw(path)
+        assert cfg["model"]["default"] == MODELS["admin"]
+        assert cfg["providers"]["fixture"]["base_url"] == url
+        assert cfg["platform_toolsets"][PLATFORM] == []
+        assert cfg["agent"]["service_tier"] == "priority"
+        cfg["model"]["default"] = MODELS[person]
+        cfg["agent"]["service_tier"] = "normal"
+    if person == "admin":
+        cfg["auxiliary"] = {"title_generation": {"enabled": False, "model_upgrade_enabled": False},
+                            "background_review": {"enabled": False}}
+    atomic_config_write(path, cfg)
+    if person == "admin":
+        (home / ".env").write_text(f"{KEY_ENV}={key}\n")
+        (home / ".env").chmod(0o600)
+    (home / "memories").mkdir(exist_ok=True)
+    (home / "memories" / "MEMORY.md").write_text(f"PRIVATE_MEMORY_{person}\n")
+
+
+def rows(path, sql, args=()):
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        return db.execute(sql, args).fetchall()
+
+
+async def exercise_media(turn, phone, calls, home, friend):
+    before = len(calls), len(phone.posts)
+    notice = await turn("admin", "thumbnail", attachment=True)
+    assert "缩略图" in notice and str(home) not in notice
+    assert (len(calls), len(phone.posts)) == (before[0], before[1] + 1)
+
+    # Inspect the actual OpenAI request's current turn, never a path, a prior
+    # turn's pixels or an adapter's intermediate MessageEvent.
+    for key in ("jpeg", "png", "gif", "file"):
+        sample = phone.media[key]
+        sender, profile = ("alice", friend) if key == "file" else ("admin", home)
+        first, fetched = len(calls), len(phone.fetches)
+        await turn(sender, key, attachment=True)
+        category = "documents" if key == "file" else "images"
+        assert phone.fetches[fetched:] == [(key, profile / "cache" / category)]
+        assert len(calls) == first + 1, (key, len(calls) - first)
+        model, owner, _, _, _, _, content = calls[-1]
+        assert (model, owner) == (MODELS[sender], sender)
+        if key == "file":
+            if isinstance(content, list):
+                assert all(part["type"] == "text" for part in content)
+                content = "".join(part["text"] for part in content)
+            assert sample.payload.decode() in content
+            assert "报价" in content and "included below" in content
+        else:
+            assert isinstance(content, list), f"{key} did not reach the native vision path"
+            urls = [part["image_url"]["url"] for part in content if part["type"] == "image_url"]
+            assert len(urls) == 1, (key, len(urls))
+            header, data = urls[0].split(",", 1)
+            assert header == f"data:{sample.mime};base64", (key, header[:64])
+            assert base64.b64decode(data, validate=True) == sample.payload, key
+
+    for sample in phone.media.values():
+        sample.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        sample.path.write_bytes(sample.payload)
+        sample.path.chmod(0o600)
+
+    for prompt, caption, expected in (("MEDIA_MIXED", CAPTION, ("gif", "png", "file")),
+                                      ("MEDIA_ONLY", "", ("jpeg",)), ("MEDIA_BINARY", "", ("binary",))):
+        start, uploaded = len(phone.posts), len(phone.uploads)
+        assert await turn("admin", prompt) == caption, prompt
+        parts = [req["content"] for _, req in phone.posts[start:]]
+        samples = [phone.media[key] for key in expected]
+        kinds = (["text", "text"] if caption else []) + [s.kind for s in samples]
+        assert [part["type"] for part in parts] == kinds, (prompt, [p["type"] for p in parts])
+        assert len(phone.uploads) == uploaded + len(samples), prompt
+        for (media_id, actual), part, sample in zip(phone.uploads[uploaded:], parts[-len(samples):],
+                                                    samples, strict=True):
+            assert actual == (sample.kind, sample.path.name, sample.payload), sample.path.name
+            assert part == {"type": sample.kind, "media_id": media_id, "sha256": sample.sha256}
+
+    # An authorized friend can submit their own attachment, but a model
+    # emitting an owner's path cannot turn it into an upload.
+    assert phone.media["file"].path.is_file()
+    start, uploaded = len(phone.posts), len(phone.uploads)
+    refused = await turn("alice", "MEDIA_FORBIDDEN")
+    assert "附件未发送" in refused and str(home) not in refused and phone.media["file"].path.name not in refused
+    assert len(phone.posts) == start + 1 and len(phone.uploads) == uploaded
+
+
+async def exercise_phase_two(turn, phone, calls, home, friend, runner):
+    from PIL import Image
+
+    # Explicitly quoted slash commands and inert text in the reference
+    # reach the model but never grant access or execute a Gateway command.
+    quoted = dict(kind="text", text="NATIVE_QUOTE /授权 stranger", available=True,
+                  message_id="9223372036854775806")
+    before = len(calls), len(phone.posts)
+    await turn("alice", "forged", room=True, quoted=quoted, ignored=True)
+    result = await turn("admin", "/new", quoted=quoted)
+    assert len(calls) == before[0] + 1 and "NATIVE_QUOTE" in str(calls[-1][-1])
+    assert "/new" in str(calls[-1][-1]) and result == CAPTION
+    assert [r["content"]["type"] for _, r in phone.posts[before[1]:]] == ["quote", "text"]
+    assert all(r["reply_to_event_id"] != quoted["message_id"] for _, r in phone.posts[before[1]:])
+    assert phone.puts[-1] == ["admin", "alice"]
+    # This model has native vision. Check sampled frames in the *current*
+    # request, not the attachment hint or a previous conversation's images.
+    await turn("admin", "video", attachment=True)
+    assert phone.fetches[-1] == ("video", home / "cache/videos")
+    content = calls[-1][-1]
+    assert isinstance(content, list) and "Video frames from " in str(content)
+    frames = [part["image_url"]["url"] for part in content if part["type"] == "image_url"]
+    assert frames
+    for frame in frames:
+        header, data = frame.split(",", 1)
+        assert header == "data:image/jpeg;base64"
+        with Image.open(io.BytesIO(base64.b64decode(data, validate=True))) as im:
+            red, green, blue = im.convert("RGB").getpixel((im.width // 2, im.height // 2))
+            assert red < 20 and green < 20 and blue > 235
+    # The friend's model has no vision capability; the attachment note
+    # should point to the copy in the friend's own profile.
+    await turn("alice", "video", attachment=True)
+    assert phone.fetches[-1] == ("video", friend / "cache/videos")
+    assert calls[-1][1] == "alice" and "video attachment" in str(calls[-1][-1]) and ".mp4" in str(calls[-1][-1])
+    for kind, key, prompt in (("video", "video", "NATIVE_VIDEO"),
+                              ("file", "tone", "NATIVE_AUDIO_FILE")):
+        first = len(phone.uploads)
+        await turn("admin", prompt)
+        assert len(phone.uploads) == first + 1 and phone.posts[-1][1]["content"]["type"] == kind
+        _, (sent_kind, filename, payload) = phone.uploads[-1]
+        assert (sent_kind, filename, payload) == (kind, phone.media[key].path.name, phone.media[key].payload)
+
+    # Only the paired handset transcribes audio. The adapter submits plain
+    # user text even when a transcript starts with a Gateway slash command.
+    with patch("speech.transcription.transcriber.transcribe_audio",
+               side_effect=AssertionError("local STT entered")) as stt, \
+            patch("tools.tts_tool.text_to_speech_tool",
+                  side_effect=AssertionError("TTS entered")) as tts:
+        before = len(calls), len(phone.fetches), len(phone.uploads)
+        for cmd in ("/voice on", "/VOICE off", "/voice"):
+            assert "语音" in await turn("admin", cmd)
+        assert (len(calls), len(phone.fetches), len(phone.uploads)) == before
+        assert not runner._voice_mode, "WeChat /voice reached the native mode setter"
+        runner._voice_mode.update({"wechat_native:admin": "all", "weixin:fixture": "all"})
+
+        for sender, key, states in (
+            ("admin", "voice_pending", ["pending", "ready"]),
+            ("alice", "voice", ["ready"]),
+        ):
+            start, first, probes = len(phone.posts), len(calls), len(phone.transcripts)
+            assert await turn(sender, key, attachment=True) == "语音转写完成"
+            assert [r["content"]["type"] for _, r in phone.posts[start:]] == ["text"]
+            assert len(calls) == first + 1 and calls[-1][1] == sender
+            assert "/new NATIVE_TRANSCRIPT" in str(calls[-1][-1])
+            assert phone.transcripts[probes:] == [(phone.events[-1]["event_id"], state) for state in states]
+            await turn(sender, key, attachment=True, replay=True, ignored=True)
+        assert runner._voice_mode == {"weixin:fixture": "all"}
+
+        start, first, probes = len(phone.posts), len(calls), len(phone.transcripts)
+        notice = await turn("admin", "voice_unavailable", attachment=True)
+        assert "语音" in notice and "文字" in notice
+        assert [r["content"]["type"] for _, r in phone.posts[start:]] == ["text"]
+        assert len(calls) == first and phone.transcripts[probes:] == [(phone.events[-1]["event_id"], "unavailable")]
+        assert (len(phone.fetches), len(phone.uploads)) == before[1:]
+        assert rows(home / "state.db", "SELECT 1 FROM messages WHERE role='assistant' "
+                    "AND instr(content, ?) > 0 LIMIT 1", ("语音转写完成",))
+        stt.assert_not_called()
+        tts.assert_not_called()
+
+
+async def exercise_favorites(turn, phone, calls):
+    start = len(calls), len(phone.posts)
+    received = await turn("admin", FAVORITES_QUERY)
+    assert received.startswith("FAVORITES_QUERY_OK\nMEDIA:") and phone.posts[-1][1]["content"]["type"] == "text", (
+        received, [(r[1], sorted(r[4]), str(r[-1])[-140:]) for r in calls[start[0]:]],
+        len(phone.favorite_queries), len(phone.favorite_adds))
+    assert (len(calls), len(phone.posts)) == (start[0] + 2, start[1] + 1)
+    assert calls[-2][4] in ({FAVORITES_TOOL}, {"tool_search", "tool_describe", "tool_call"}), calls[-2][4]
+    assert "FAVORITES_RESULT" in calls[-1][3]
+    assert len(phone.favorite_queries) == 1 and not phone.favorite_adds
+    query = phone.favorite_queries[-1]
+    assert query["origin_event_id"] == phone.events[-1]["event_id"]
+    assert "action" not in query and query["q"] == "FAVORITES_QUERY"
+
+    start = len(calls), len(phone.posts)
+    received = await turn("admin", FAVORITES_WRITE)
+    assert received == "FAVORITES_WRITE_OK", (
+        received, [(r[1], sorted(r[4]), str(r[-1])[-140:]) for r in calls[start[0]:]],
+        len(phone.favorite_queries), len(phone.favorite_adds))
+    assert (len(calls), len(phone.posts)) == (start[0] + 2, start[1] + 1)
+    assert calls[-2][4] in ({FAVORITES_TOOL}, {"tool_search", "tool_describe", "tool_call"}), calls[-2][4]
+    assert "322" in calls[-1][3] and "synced" in calls[-1][3]
+    assert len(phone.favorite_queries) == len(phone.favorite_adds) == 1
+    add, key = phone.favorite_adds[-1]
+    assert add["origin_event_id"] == phone.events[-1]["event_id"] and key
+    assert add["kind"] == "text" and add["text"] == "FAVORITES_WRITE"
+
+    # Both users may normally invoke the gateway from a real group mention.
+    # Personal favorites remain invisible there and in the authorized friend's DM.
+    for sender, room in (("admin", True), ("alice", False), ("alice", True)):
+        start = len(calls), len(phone.posts)
+        assert await turn(sender, FAVORITES_QUERY, room=room, mention=room) == "FAVORITES_DENIED"
+        assert (len(calls), len(phone.posts)) == (start[0] + 1, start[1] + 1)
+        assert calls[-1][1] == sender and FAVORITES_TOOL not in calls[-1][4]
+        assert "FAVORITES_RESULT" not in calls[-1][3]
+        assert len(phone.favorite_queries) == len(phone.favorite_adds) == 1
+
+    start = len(calls), len(phone.posts)
+    assert "FAVORITES_RESULT" in await turn("admin", "/收藏 搜索 FAVORITES_QUERY")
+    assert (len(calls), len(phone.posts)) == (start[0], start[1] + 1)
+    assert len(phone.favorite_queries) == 2 and len(phone.favorite_adds) == 1
+    query = phone.favorite_queries[-1]
+    assert query["origin_event_id"] == phone.events[-1]["event_id"]
+    assert "action" not in query and query["q"] == "FAVORITES_QUERY"
+
+
+async def exercise(runner, phone, service, home, state, url, key, calls):
+    adapter = next(adapter for p, adapter in runner.adapters.items() if p.value == PLATFORM)
+
+    async def turn(sender, text, *, room=False, mention=False, ignored=False, attachment=False, quoted=None,
+                   replay=False):
+        start = len(phone.posts)
+        before = len(calls), len(phone.fetches), len(phone.uploads), len(phone.transcripts)
+        if quoted is not None:
+            event = phone.add(message_kind="quote", message_id=f"fixture-{len(phone.events)+1}",
+                              text=text, quoted=quoted, sender_id=sender,
+                              conversation=dict(type="room", id="123@chatroom") if room else dict(type="contact", id=sender),
+                              native_mentions=["self"] if mention else [], mentions_self=mention, mentions_verified=mention)
+        else:
+            event = (phone.attachment(sender, text, replay=replay) if attachment
+                     else phone.message(sender, text, room, mention))
+        end = time.monotonic() + 60
+        status = "waiting for ACK"
+        while time.monotonic() < end:
+            if phone.acks and phone.acks[-1] >= event["seq"]:
+                inbox = rows(state / "events.sqlite",
+                             "SELECT state,raw IS NULL FROM wn_inbox WHERE seq=?", (event["seq"],))
+                if ignored:
+                    assert not inbox and len(phone.posts) == start, (text, inbox)
+                    assert before == (len(calls), len(phone.fetches), len(phone.uploads),
+                                      len(phone.transcripts)), text
+                    return
+                assert inbox, f"{sender} {text} was dropped at admission"
+                status, finished = inbox[0]
+                if finished:
+                    if status != "sent" and sender == "alice":
+                        from hermes_cli.config import read_user_config_raw
+                        from hermes_cli.profile_env import load_env_file
+                        for profile in service.access.state()["bindings"]:
+                            directory = service.profiles.path(profile["profile"])
+                            cfg = read_user_config_raw(directory / "config.yaml")
+                            print("profile sections", list(cfg), "agent", list(cfg.get("agent", {})),
+                                  "env keys", list(load_env_file(directory / ".env")),
+                                  "plugins", list((directory / "plugins").glob("*")))
+                            service.profiles.check_friend(profile["profile"])
+                    assert status == "sent", (sender, text, status)
+                    # The mobile outbox can finish while the adapter is still
+                    # releasing the gateway's busy guard for this conversation.
+                    if event["event_id"] not in adapter._tickets:
+                        break
+            await asyncio.sleep(0.05)
+        else:
+            raise TimeoutError((sender, text, status, runner.served_profile_names(), len(calls)))
+        sent = phone.posts[start:]
+        assert sent and all(req["action"] == "send" and req["reply_to_event_id"] == event["event_id"]
+                            and req["target"] == event["data"]["conversation"]
+                            and req["binding"] == phone.binding for _, req in sent)
+        label = "<confirmation control>" if re.match(r"(?:选择|确认|取消)发送 ", text) else text
+        print(f"Delivered {sender} {label} in {len(sent)} part(s)", flush=True)
+        return "".join(req["content"]["text"] for _, req in sent if req["content"]["type"] in ("text", "quote"))
+
+    async def chat(sender, marker, history=(), *, room=False):
+        from hermes_cli.models import resolve_fast_mode_overrides
+
+        first = len(calls)
+        configured_tier = "priority" if sender == "admin" else None
+        with patch.object(runner, "_resolve_turn_agent_config", wraps=runner._resolve_turn_agent_config) as resolve:
+            text = await turn(sender, marker, room=room, mention=room)
+        selected = [call.kwargs["tier"] for call in resolve.call_args_list if call.args[1] == MODELS[sender]]
+        assert selected == [configured_tier], (sender, selected)
+        assert text.count(f"{MODELS[sender]} received {marker}") == 1, (sender, text[:200])
+        matched = [call for call in calls[first:] if marker in call[2]]
+        assert len(matched) == 1, (marker, len(matched))
+        model, memory_owner, seen, messages, tools, tier, _ = matched[0]
+        assert (model, memory_owner) == (MODELS[sender], sender)
+        assert seen == [*history, marker], (marker, seen)
+        assert bool(tools) == (sender == "admin"), f"Unexpected tools for {sender}"
+        # Stock Hermes may omit priority for local or third-party providers.
+        # The adapter passes the profile preference to the native resolver;
+        # the outgoing request still has to obey this version's route policy.
+        overrides = (resolve_fast_mode_overrides(model, provider="custom", base_url=url, tier=configured_tier)
+                     if configured_tier else None)
+        assert tier == (overrides or {}).get("service_tier"), (sender, tier)
+        for person in MODELS:
+            assert (f"PRIVATE_MEMORY_{person}" in messages) == (sender == person), (sender, person)
+
+    await turn("alice", "WXCHECK_DENIED_1", ignored=True)
+    await turn("alice", "jpeg", attachment=True, ignored=True)
+    await turn("alice", "voice", attachment=True, ignored=True)
+    await chat("admin", "WXCHECK_ADMIN_1")
+    result = await turn("admin", "/授权 alice")
+    bindings = service.access.state()["bindings"]
+    assert len(bindings) == 1 and bindings[0]["wxid"] == "alice", result
+    name = bindings[0]["profile"]
+    assert name.startswith("wx-") and name in result
+    friend = service.profiles.path(name)
+    configure(friend, url, "alice", key)
+    service.profiles.check_friend(name)
+    await chat("alice", "WXCHECK_ALICE_1")
+    assert name in runner.served_profile_names()
+    authority = runner.session_authorities.for_home(friend)
+    assert authority is not None and authority is not runner.session_authorities.launch
+    await turn("alice", "WXCHECK_FORGED_1", room=True, ignored=True)
+    await chat("alice", "WXCHECK_ROOM_1", room=True)
+    # A friend's slash-shaped text must reach their model as ordinary input.
+    before = len(calls)
+    await turn("alice", "/new")
+    assert len(calls) == before + 1 and calls[-1][1] == "alice" and "/new" in calls[-1][3]
+    await chat("admin", "WXCHECK_ADMIN_2", ["WXCHECK_ADMIN_1"])
+
+    before = len(calls)
+    listing = await turn("admin", "/model")
+    assert MODELS["admin"] in listing, listing[:200]
+    prompt = await turn("admin", "/new")
+    assert "new" in prompt.lower(), prompt[:200]
+    confirmation = await turn("admin", "/approve")
+    assert confirmation and len(calls) == before, "A gateway command was forwarded to inference"
+    await chat("admin", "WXCHECK_ADMIN_3")
+    await chat("alice", "WXCHECK_ALICE_2", ["WXCHECK_ALICE_1"])
+    from hermes_cli.config import atomic_config_write, read_user_config_raw
+    cfg = read_user_config_raw(friend / "config.yaml")
+    for enabled in (True, False):
+        cfg["platform_toolsets"]["cli"] = ["todo"] if enabled else []
+        atomic_config_write(friend / "config.yaml", cfg)
+        await turn("alice", "MEDIA_TODO_" + str(enabled))
+        assert calls[-1][1] == "alice" and bool(calls[-1][4]) == enabled, ("tool policy", enabled, calls[-1][4])
+    await exercise_media(turn, phone, calls, home, friend)
+    await exercise_phase_two(turn, phone, calls, home, friend, runner)
+    await exercise_favorites(turn, phone, calls)
+    assert "已撤销" in await turn("admin", "/撤销 alice")
+    await turn("alice", "WXCHECK_REVOKED_1", ignored=True)
+    await turn("alice", "gif", attachment=True, ignored=True)
+    assert phone.puts[-1] == ["admin"]
+    assert len(phone.posts) == len({key for key, _ in phone.posts})
+
+    def sessions(path):
+        result = {}
+        for sid, content in rows(path / "state.db", "SELECT session_id,content FROM messages WHERE role='user'"):
+            for marker in MARKER.findall(str(content)):
+                assert marker not in result, f"Repeated user message {marker}"
+                result[marker] = sid
+        return result
+
+    owner_rows, friend_rows = sessions(home), sessions(friend)
+    assert set(owner_rows) == {"WXCHECK_ADMIN_1", "WXCHECK_ADMIN_2", "WXCHECK_ADMIN_3"}, owner_rows
+    assert set(friend_rows) == {"WXCHECK_ALICE_1", "WXCHECK_ALICE_2", "WXCHECK_ROOM_1"}, friend_rows
+    assert owner_rows["WXCHECK_ADMIN_1"] == owner_rows["WXCHECK_ADMIN_2"] != owner_rows["WXCHECK_ADMIN_3"]
+    assert friend_rows["WXCHECK_ALICE_1"] == friend_rows["WXCHECK_ALICE_2"] != friend_rows["WXCHECK_ROOM_1"]
+    assert not (home / "state.db").samefile(friend / "state.db")
+
+
+async def run(home, state, url, key, calls, media):
+    from test_hermes import Synthetic
+    from wechat_native import register
+    from wechat_native.phone import Phone, PhoneError
+    from wechat_native.service import Service
+    from gateway.config import GatewayConfig, Platform, PlatformConfig
+    from gateway.platform_registry import PlatformEntry, platform_registry
+    from gateway.run import GatewayRunner
+    from gateway.run_runtime import initialize_gateway_runtime
+    from gateway.runtime_ownership import process_ownership
+    from tools.registry import registry
+
+    class TranscriptLink(Phone):
+        """Use real binding and transcript logic with synthetic HTTP responses."""
+        def __init__(self, handset):
+            self._binding = handset.binding.copy()
+            self.handset = handset
+
+        def _json(self, method, path, **kwargs):
+            if (method, path) == ("GET", "status"):
+                return {"binding": self.binding, **self.binding, "hook": "ready", "service": "ready"}
+            if (method, path) == ("GET", "capabilities"):
+                return {"binding": self.binding, "items": [dict(name="voice", direction="receive", enabled=True)]}
+            assert method == "POST" and kwargs.get("body") == {} and 0 < kwargs["timeout"] <= 4
+            endpoint = re.fullmatch(r"events/(e[0-9]+)/transcript", path)
+            assert endpoint, (method, path)
+            event_id = endpoint.group(1)
+            event = next(e for e in self.handset.events if e["event_id"] == event_id)
+            case = self.handset.incoming[event["data"]["message_id"]]
+            assert event["binding"] == self.binding and event["data"]["kind"] == "voice"
+            if case == "voice_unavailable":
+                state = "unavailable"
+            elif case == "voice_pending" and (event_id, "pending") not in self.handset.transcripts:
+                state = "pending"
+            else:
+                assert case in ("voice", "voice_pending")
+                state = "ready"
+            self.handset.transcripts.append((event_id, state))
+            result = dict(binding=self.binding, event_id=event_id, state=state)
+            if state == "ready":
+                result["text"] = "/new NATIVE_TRANSCRIPT"
+            return result
+
+    class Handset(Synthetic):
+        def __init__(self):
+            super().__init__()
+            self.media = media
+            self.incoming = {}
+            self.fetches = []
+            self.uploads = []
+            self.transcripts = []
+            self.favorite_queries = []
+            self.favorite_adds = []
+            self.transcript = TranscriptLink(self).transcript
+
+        def attachment(self, sender, key, *, replay=False):
+            if replay:
+                previous = self.events[-1]
+                assert self.incoming[previous["data"]["message_id"]] == key
+                event = {**previous, "seq": len(self.events) + 1}
+                self.events.append(event)
+                return event
+            message_id = f"fixture-{len(self.events) + 1}"
+            self.incoming[message_id] = key
+            if key == "thumbnail":
+                kind = "image"
+            elif key in ("voice", "voice_pending", "voice_unavailable"):
+                kind = "voice"
+            else:
+                kind = self.media[key].kind
+            return self.add(message_id=message_id, message_kind=kind, text=None, sender_id=sender,
+                            conversation={"type": "contact", "id": sender})
+
+        def fetch_media(self, event, directory):
+            key = self.incoming[event["data"]["message_id"]]
+            self.fetches.append((key, directory.parent))
+            if key == "thumbnail":
+                raise PhoneError(0, "thumbnail_only")
+            sample = self.media[key]
+            assert event["binding"] == self.binding and event["data"]["kind"] == sample.kind
+            path = directory / ("verified" + sample.path.suffix)
+            path.write_bytes(sample.payload)
+            path.chmod(0o600)
+            return dict(kind=sample.kind, filename=sample.path.name, path=path, mime_type=sample.mime,
+                        quality="original", bytes=len(sample.payload), sha256=sample.sha256)
+
+        def upload_media(self, path, kind, filename, *, sha256, upload_id, checkpoint, cancelled):
+            assert not cancelled() and not upload_id
+            checkpoint("u_" + secrets.token_hex(16))
+            payload = path.read_bytes()
+            assert hashlib.sha256(payload).hexdigest() == sha256
+            media_id = "m_" + secrets.token_hex(16)
+            self.uploads.append((media_id, (kind, filename, payload)))
+            return dict(type=kind, media_id=media_id, sha256=sha256)
+
+        def hints(self, after):
+            time.sleep(0.1)
+            if len(self.events) > after:
+                yield len(self.events)
+
+        def status(self):
+            return {"hook": "ready", "service": "ready"}
+
+        def favorites_query(self, body):
+            self.favorite_queries.append(dict(body))
+            assert body["origin_event_id"] == self.events[-1]["event_id"]
+            return {"binding": self.binding, "items": [
+                {"id": "321", "kind": "text", "text": "FAVORITES_RESULT", "synced": True},
+            ]}
+
+        def favorites_add(self, body, key):
+            self.favorite_adds.append((dict(body), key))
+            assert body["origin_event_id"] == self.events[-1]["event_id"] and key
+            return {"binding": self.binding, "state": "synced", "id": "322"}
+
+    def register_platform(**kwargs):
+        platform_registry.register(PlatformEntry(**kwargs), scope=platform_registry.current_scope_key())
+
+    def register_tool(**kwargs):
+        registry.register(**kwargs, scope=registry.current_scope_key())
+
+    register(SimpleNamespace(register_platform=register_platform, register_tool=register_tool,
+                             register_hook=lambda *args, **kwargs: None))
+    platform = Platform(PLATFORM)
+    phone = Handset()
+    with patch("wechat_native.service.config", return_value=(home, state, phone)):
+        service = Service()
+        service.access.owner("admin", "default")
+        # Mirror the native bootstrap's profile lock and runtime initialization,
+        # without starting the interactive API, control socket or cron ticker.
+        cfg = GatewayConfig(platforms={platform: PlatformConfig(enabled=True, typing_indicator=False)},
+                            multiplex_profiles=True, sessions_dir=home / "sessions")
+        cfg._runtime_profile_homes = (("default", home),)
+        process_ownership.reserve([home])
+        try:
+            runner = GatewayRunner(cfg)
+            await initialize_gateway_runtime(runner)
+            from gateway.control_socket import GatewayControlServer
+            runner.session_control_server = GatewayControlServer(home)
+            runner.session_control_server.ticket_store = runner.session_ticket_store
+            try:
+                assert await runner.start() and platform in runner.adapters, "Native adapter did not start"
+                await exercise(runner, phone, service, home, state, url, key, calls)
+            finally:
+                await runner.stop()
+        finally:
+            process_ownership.close()
+
+
+def main():
+    if not __debug__ or {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise SystemExit("Use a Docker-Hermes container with --network none and Python assertions enabled")
+    sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "plugin"), "/opt/hermes"]
+    # Preserve gateway exceptions on failure instead of reporting only a lost receipt.
+    logging.basicConfig(level=logging.WARNING)
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="native-gateway-", dir="/tmp") as tmp:
+        root = Path(tmp)
+        home, state, device = root / ".hermes", root / "state", root / "device"
+        for directory in (home, state, device):
+            directory.mkdir()
+        env = {k: os.environ[k] for k in ("PATH", "VIRTUAL_ENV", "LANG", "PYTHONPATH") if k in os.environ}
+        # We create GatewayRunner directly. Match run_bootstrap's presence
+        # marker, which the native cronjob_manage registration requires.
+        env.update(HOME=tmp, HERMES_HOME=str(home), WN_ENABLED="1", WN_OWNER_HOME=str(home), WN_STATE=str(state),
+                   WN_DEVICE=str(device), WN_ENDPOINT="https://127.0.0.1:1", WN_LIVE_SCOPE="authorized",
+                   HERMES_EXEC_ASK="1",
+                   HERMES_DISABLE_LAZY_INSTALLS="1", TOKENIZERS_PARALLELISM="false",
+                   NO_PROXY="127.0.0.1,localhost")
+        key = secrets.token_hex(24)
+        media = fixtures(home)
+        with (chdir(root), patch.dict(os.environ, env, clear=True), model_endpoint(key, media) as (url, calls),
+              patch("wechat_native.activation.configured", return_value=True)):
+            configure(home, url, "admin", key)
+            asyncio.run(run(home, state, url, key, calls, media))
+    print("PASS: real gateway, isolated profiles and memory, native credential sharing, /model, /new, revocation, "
+          "native JPEG/PNG/GIF bytes, UTF-8 documents, ordered MEDIA actions, "
+          "native WeChat transcripts with text replies, quote, H.264 and private favorites")
+
+
+if __name__ == "__main__":
+    main()

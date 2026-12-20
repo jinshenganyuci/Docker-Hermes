@@ -1,0 +1,44 @@
+name: WeChat Native compatibility
+
+on:
+  pull_request:
+    paths:
+      - 'extensions/wechat-native/**'
+      - '.github/workflows/wechat-native.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - release: docker-hermes-104
+            image: ghcr.io/jinshenganyuci/docker-hermes@sha256:2380d81d3f59a44a1e078062b2ccb91639318c006e18c9cef32d2f3f08bf4b9a
+          - release: upstream-desktop-108
+            image: docker.io/nousresearch/hermes-agent:v1.0.8-desktop@sha256:5b209dabce016bec5c3d251b758121cea6e7f91bad7cd6c69b725b51e614a784
+    env:
+      IMAGE: ${{ matrix.image }}
+      RELEASE: ${{ matrix.release }}
+      WN_ENDPOINT: https://phone.invalid
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify the stock Compose file and isolate the extension
+        run: |
+          for script in extensions/wechat-native/scripts/*.sh; do bash -n "$script"; done
+          docker compose -f compose.yaml config --quiet
+          docker pull "$IMAGE"
+      - name: Check discovery, permissions and offline Gateway
+        run: bash extensions/wechat-native/scripts/check.sh "$IMAGE"
+      - name: Compile Desktop assets and validate the optional Compose overlay
+        run: |
+          bash extensions/wechat-native/scripts/prepare.sh "$IMAGE" "$RELEASE"
+          bash extensions/wechat-native/scripts/compose.sh "$RELEASE" config --quiet
+          python3 -B extensions/wechat-native/tests/check_release.py "$RELEASE"

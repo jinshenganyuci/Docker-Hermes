@@ -20,6 +20,10 @@ docker compose up -d --pull never
 - 版本标签示例为 `v1.0.4-full-r3`，另提供 `sha-<前 12 位提交号>`。上游更新可重用项目提交，建议生产环境锁定镜像摘要。
 - 使用其他版本的外挂补丁时，先移除覆盖 `/opt/hermes` 下 Python 文件的旧挂载。新镜像内置补丁，运行时不需要源码、域名白名单或额外的速度开关。
 
+## 可选微信扩展
+
+[WeChat Native](extensions/wechat-native/README.md) 通过已配对的手机连接原生 Gateway。扩展默认关闭，需要单独准备兼容版本。基础镜像和原有启动命令均不加载它。使用官方 Weixin 的用户可以继续沿用现有配置。
+
 ## 功能
 
 | 类别 | 镜像内的支持 |
