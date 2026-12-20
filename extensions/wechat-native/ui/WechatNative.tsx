@@ -1,11 +1,14 @@
+import { SiWechat } from '@icons-pack/react-simple-icons'
 import { useStore } from '@nanostores/react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-import { $apiRequestScope } from '@/api/client'
+import { $apiRequestScope, type ProfileScope } from '@/api/client'
 import { pluginRest } from '@/api/plugins'
+import { StatusDot } from '@/components/status-dot'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { RefreshCw, Search, ShieldCheck } from '@/lib/icons'
+import { cn } from '@/lib/utils'
 import { $focusedAgentOwner } from '@/store/focused-agent'
 import { $settingsScopeProfile } from '@/store/settings-scope'
 
@@ -36,6 +39,57 @@ const selectClass = 'min-h-9 w-full min-w-0 max-w-full rounded-md border border-
 const tools: Record<string, string> = {
   web: '网页检索', vision: '识图', image_gen: '生成图片', memory: '记忆', session_search: '会话搜索',
   todo: '待办', clarify: '追问'
+}
+
+// A passive notice only. The normal platform card takes over after the
+// paired adapter appears in the backend's platform list.
+export function needsWechatNativeSetup(platforms: readonly { id: string }[] | null, scope: ProfileScope) {
+  const profile = typeof scope === 'object' ? scope?.profile ?? 'default' : scope
+  return profile === 'default' && platforms !== null && !platforms.some(platform => platform.id === plugin)
+}
+
+export function WechatNativeSetup({ className }: { className?: string }) {
+  const guide = 'https://github.com/jinshenganyuci/Docker-Hermes/blob/main/extensions/wechat-native/README.md'
+  return (
+    <details className={cn('min-w-0 rounded-xl border border-border bg-background text-sm text-foreground', className)}>
+      <summary className="cursor-pointer rounded-xl px-4 py-3 focus-visible:outline-2 focus-visible:outline-primary">
+        <span className="ml-1 inline-flex flex-wrap items-center gap-2 align-middle">
+          <SiWechat aria-hidden className="size-4 text-[#07c160]" />
+          <span className="font-semibold">WeChat Native</span>
+          <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+            <StatusDot tone="muted" /> 未连接 · 首次设置
+          </span>
+        </span>
+      </summary>
+      <div className="grid gap-2 border-t border-border px-4 py-3 text-xs leading-relaxed text-muted-foreground">
+        <p>以下步骤适用于 Docker-Hermes 内置版。微信默认关闭，需要先在手机端完成配对。</p>
+        <ol className="grid list-decimal gap-2 pl-4">
+          <li>在 <code className="break-all">./data/wechat-native-private/</code> 下准备 <code>device/</code> 和 <code>state/</code>。
+            把配对签发的 <code>binding.json</code>、<code>ca.pem</code>、<code>client.pem</code> 和 <code>client.key</code>
+            放入 <code>device/</code>。主动发送和例行任务投递还需要手机端独立签发的 <code>delivery.key</code>。</li>
+          <li>在 <code>./data/.env</code> 加入 <code>WN_ENABLED=1</code> 和 <code className="break-all">WN_ENDPOINT=https://手机地址</code>。
+            地址须匹配手机端证书，密钥只放在设备目录。</li>
+          <li>在 <code>./data/config.yaml</code> 合并下列配置，保留原有配置。
+            <pre className="mt-1 overflow-x-auto rounded-md bg-muted p-2 font-mono text-foreground">
+              {`plugins:
+  enabled:
+    - wechat_native
+platforms:
+  wechat_native:
+    enabled: true
+gateway:
+  multiplex_profiles: true`}
+            </pre>
+          </li>
+        </ol>
+        <p>配对目录和文件应归容器用户所有，目录权限为 <code>0700</code>，私钥权限为 <code>0600</code>。</p>
+        <p>运行 <code>docker compose restart hermes</code>，再刷新页面并在管理中绑定管理员。</p>
+        <a className="w-fit text-primary underline underline-offset-2" href={guide} rel="noopener noreferrer" target="_blank">
+          查看配对、权限和外挂部署说明
+        </a>
+      </div>
+    </details>
+  )
 }
 
 function PolicyHelp() {

@@ -4,7 +4,7 @@
 
 ## 可选的 WeChat Native
 
-常规部署无需下载扩展。已安装的用户升级前请先核对[兼容性和回滚步骤](../extensions/wechat-native/README.md)，同时备份同目录下的私有配对数据和事件账本。基础 Compose 命令不会加载扩展，重新创建容器会停用相应挂载。
+微信功能已在构建阶段装入镜像。已有基础 Compose 的用户在备份后执行 `docker compose pull hermes && docker compose up -d hermes` 即可获取新版。微信默认关闭，首次启用前请查看[配对和权限说明](../extensions/wechat-native/README.md)。旧版外挂用户须保留设备和账本，先按同一文档迁移挂载。
 
 ## 全新安装
 
