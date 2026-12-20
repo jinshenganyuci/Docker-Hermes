@@ -1,5 +1,7 @@
 """Mounted under the authenticated Hermes dashboard. No separate web listener."""
 import importlib.util
+import json
+from starlette.concurrency import run_in_threadpool
 import os
 from pathlib import Path
 import re
@@ -19,6 +21,7 @@ from _wn_dashboard.service import Service, AccessError, PhoneError
 from _wn_dashboard.access import _person, _label
 from _wn_dashboard.activation import enabled, configured
 from _wn_dashboard.dispatch import owner_id
+from _wn_dashboard import pairing_manager as manager
 
 
 def scope(request: Request, response: Response):
@@ -40,7 +43,7 @@ def scope(request: Request, response: Response):
         raise HTTPException(503, "手机通道未就绪，或绑定已变化", headers=private) from None
 
 
-router = APIRouter(dependencies=[Depends(scope)])
+business = APIRouter(dependencies=[Depends(scope)])
 
 
 class Person(BaseModel):
@@ -86,12 +89,12 @@ class PermissionsView(BaseModel):
     message: str
 
 
-@router.get("/state")
+@business.get("/state")
 def state():
     return Service().state()
 
 
-@router.post("/contacts")
+@business.post("/contacts")
 def contacts(change: FriendLookup):
     if not change.q.strip() or any(ord(c) < 32 for c in change.q):
         raise HTTPException(400, "请提供好友搜索词")
@@ -107,7 +110,7 @@ def contacts(change: FriendLookup):
     return {"items": items}
 
 
-@router.post("/delivery/targets")
+@business.post("/delivery/targets")
 def delivery_targets(change: Lookup):
     if not change.q.strip() or any(ord(c) < 32 for c in change.q):
         raise HTTPException(400, "请提供好友或群聊搜索词")
@@ -131,23 +134,23 @@ def delivery_targets(change: Lookup):
     return result
 
 
-@router.post("/owner")
+@business.post("/owner")
 def owner(change: Person):
     return {"profile": Service().access.owner(change.wxid)}
 
 
-@router.post("/bind")
+@business.post("/bind")
 def bind(change: Assignment):
     return {"profile": Service().access.bind(change.wxid, change.profile)}
 
 
-@router.post("/revoke")
+@business.post("/revoke")
 def revoke(change: Person):
     Service().access.revoke(change.wxid)
     return {"revoked": True}
 
 
-@router.get("/permissions", response_model=PermissionsView)
+@business.get("/permissions", response_model=PermissionsView)
 def permissions(request: Request, agent: str = Query(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")):
     # 'profile' always denotes the requesting Hermes principal, never the candidate.
     if request.query_params.getlist("agent") != [agent]:
@@ -155,7 +158,86 @@ def permissions(request: Request, agent: str = Query(pattern=r"^[a-z0-9][a-z0-9_
     return Service().access.permissions(agent)
 
 
-@router.post("/permissions/mcp", response_model=PermissionsView)
+@business.post("/permissions/mcp", response_model=PermissionsView)
 def mcp(change: MCPDecision):
     decision = (change.server, change.fingerprint, change.approved)
     return Service().access.permissions(change.agent, approval=decision)
+
+
+# Bundled dashboard routes receive Hermes authentication before this router.
+# Only enrollment is available before activation, and only at the owner root.
+_PRIVATE = {'Cache-Control': 'no-store'}
+
+
+def pairing_scope(request: Request, response: Response):
+    response.headers.update(_PRIVATE)
+    if list(request.query_params.multi_items()) != [('profile', 'default')]:
+        raise HTTPException(403, 'not_owner', headers=_PRIVATE)
+    if request.headers.get('sec-fetch-site') == 'cross-site':
+        raise HTTPException(403, 'not_owner', headers=_PRIVATE)
+    if request.method == 'POST' and request.headers.get('content-type', '').split(';')[0].strip() != 'application/json':
+        raise HTTPException(415, 'invalid_request', headers=_PRIVATE)
+    try:
+        manager.owner_home()
+        yield
+    except manager.client.PairingError as exc:
+        raise HTTPException(409, exc.code, headers=_PRIVATE) from None
+    except manager.Problem as exc:
+        raise HTTPException(409, str(exc), headers=_PRIVATE) from None
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, 'pairing_unavailable', headers=_PRIVATE) from None
+
+
+router = APIRouter()
+router.include_router(business)
+setup = APIRouter(prefix='/pairing', dependencies=[Depends(pairing_scope)])
+
+
+async def _fields(request, **types):
+    # Avoid FastAPI validation detail containing untrusted request bodies.
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError
+        return result
+    try:
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > 1024:
+                raise ValueError
+            data.extend(chunk)
+        obj = json.loads(data.decode(), object_pairs_hook=unique)
+        if (type(obj) is not dict or obj.keys() != types.keys()
+                or any(type(obj[k]) is not kind for k, kind in types.items())):
+            raise ValueError
+        return obj
+    except (ValueError, TypeError, RecursionError):
+        raise HTTPException(400, 'invalid_request', headers=_PRIVATE) from None
+
+
+@setup.get('')
+def pairing_status():
+    return manager.status()
+
+
+@setup.post('/connect')
+async def pair(request: Request):
+    fields = await _fields(request, address=str, token=str)
+    return await run_in_threadpool(manager.connect, **fields)
+
+
+@setup.post('/switch')
+async def switch(request: Request):
+    fields = await _fields(request, enabled=bool)
+    return await run_in_threadpool(manager.switch, **fields)
+
+
+@setup.post('/disconnect')
+async def unpair(request: Request):
+    await _fields(request)
+    return await run_in_threadpool(manager.disconnect)
+
+
+router.include_router(setup)

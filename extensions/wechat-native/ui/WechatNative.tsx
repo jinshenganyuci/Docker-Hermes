@@ -1,17 +1,21 @@
 import { SiWechat } from '@icons-pack/react-simple-icons'
 import { useStore } from '@nanostores/react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from 'react'
 
-import { $apiRequestScope, type ProfileScope } from '@/api/client'
+import { $apiRequestScope, hermesApiAs, type ProfileScope, type ResolvedOwner } from '@/api/client'
 import { pluginRest } from '@/api/plugins'
 import { StatusDot } from '@/components/status-dot'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { RefreshCw, Search, ShieldCheck } from '@/lib/icons'
+import { Switch } from '@/components/ui/switch'
+import { Link2, RefreshCw, Search, ShieldCheck } from '@/lib/icons'
 import { cn } from '@/lib/utils'
+import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $focusedAgentOwner } from '@/store/focused-agent'
 import { $settingsScopeProfile } from '@/store/settings-scope'
+import { $gatewayRestarting, runGatewayRestart, watchGatewayRestartOutcome } from '@/store/system-actions'
 
+import { connectionTargetKey } from '../../../electron/connection-target'
 import { useSettingsOwner } from '../settings/profile-scope'
 
 type Friend = { wxid: string; nickname?: string; remark?: string }
@@ -41,53 +45,30 @@ const tools: Record<string, string> = {
   todo: '待办', clarify: '追问'
 }
 
-// A passive notice only. The normal platform card takes over after the
-// paired adapter appears in the backend's platform list.
 export function needsWechatNativeSetup(platforms: readonly { id: string }[] | null, scope: ProfileScope) {
   const profile = typeof scope === 'object' ? scope?.profile ?? 'default' : scope
   return profile === 'default' && platforms !== null && !platforms.some(platform => platform.id === plugin)
 }
 
-export function WechatNativeSetup({ className }: { className?: string }) {
-  const guide = 'https://github.com/jinshenganyuci/Docker-Hermes/blob/main/extensions/wechat-native/README.md'
+// A successful enrollment immediately changes the platform registry. Keep
+// the open form mounted through that refresh so the owner can be selected.
+export function useWechatNativeSetup(platforms: readonly { id: string }[] | null, scope: ProfileScope, className?: string) {
+  const [openScope, setOpenScope] = useState<string>()
+  const key = JSON.stringify(scope ?? null)
+  const expanded = openScope === key
+  if (!expanded && !needsWechatNativeSetup(platforms, scope)) return null
+
   return (
-    <details className={cn('min-w-0 rounded-xl border border-border bg-background text-sm text-foreground', className)}>
+    <details className={cn('min-w-0 rounded-xl border border-border bg-background text-sm text-foreground', className)}
+      key={key} onToggle={event => setOpenScope(event.currentTarget.open ? key : undefined)}>
       <summary className="cursor-pointer rounded-xl px-4 py-3 focus-visible:outline-2 focus-visible:outline-primary">
         <span className="ml-1 inline-flex flex-wrap items-center gap-2 align-middle">
           <SiWechat aria-hidden className="size-4 text-[#07c160]" />
           <span className="font-semibold">WeChat Native</span>
-          <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-            <StatusDot tone="muted" /> 未连接 · 首次设置
-          </span>
+          <span className="text-xs text-muted-foreground">{expanded ? '管理' : '连接手机'}</span>
         </span>
       </summary>
-      <div className="grid gap-2 border-t border-border px-4 py-3 text-xs leading-relaxed text-muted-foreground">
-        <p>以下步骤适用于 Docker-Hermes 内置版。微信默认关闭，需要先在手机端完成配对。</p>
-        <ol className="grid list-decimal gap-2 pl-4">
-          <li>在 <code className="break-all">./data/wechat-native-private/</code> 下准备 <code>device/</code> 和 <code>state/</code>。
-            把配对签发的 <code>binding.json</code>、<code>ca.pem</code>、<code>client.pem</code> 和 <code>client.key</code>
-            放入 <code>device/</code>。主动发送和例行任务投递还需要手机端独立签发的 <code>delivery.key</code>。</li>
-          <li>在 <code>./data/.env</code> 加入 <code>WN_ENABLED=1</code> 和 <code className="break-all">WN_ENDPOINT=https://手机地址</code>。
-            地址须匹配手机端证书，密钥只放在设备目录。</li>
-          <li>在 <code>./data/config.yaml</code> 合并下列配置，保留原有配置。
-            <pre className="mt-1 overflow-x-auto rounded-md bg-muted p-2 font-mono text-foreground">
-              {`plugins:
-  enabled:
-    - wechat_native
-platforms:
-  wechat_native:
-    enabled: true
-gateway:
-  multiplex_profiles: true`}
-            </pre>
-          </li>
-        </ol>
-        <p>配对目录和文件应归容器用户所有，目录权限为 <code>0700</code>，私钥权限为 <code>0600</code>。</p>
-        <p>运行 <code>docker compose restart hermes</code>，再刷新页面并在管理中绑定管理员。</p>
-        <a className="w-fit text-primary underline underline-offset-2" href={guide} rel="noopener noreferrer" target="_blank">
-          查看配对、权限和外挂部署说明
-        </a>
-      </div>
+      {expanded && <div className="border-t border-border p-4"><WechatNative setup /></div>}
     </details>
   )
 }
@@ -235,20 +216,328 @@ function Identity({ friend }: { friend: Friend }) {
   )
 }
 
-// pluginRest follows the focused chat. Do not show or edit another profile's
-// grants when the settings owner differs from the request's actual owner.
-export default function WechatNative() {
+type PairingStatus = {
+  paired: boolean
+  endpoint: string
+  account_id: string
+  managed: boolean
+  enabled: boolean
+  restart_required: boolean
+  restart_started?: boolean
+}
+
+type PairAction = 'connect' | 'disconnect' | 'switch' | 'restart'
+type PairBody = { address: string; token: string } | { enabled: boolean }
+
+const pairingPath = '/api/plugins/wechat_native/pairing'
+
+const pairingErrors: Record<string, string> = {
+  invalid_address: '请填写手机 App 显示的局域网地址。',
+  invalid_token: '配对 Token 无效或已用过。请在手机 App 里生成新的 Token。',
+  pin_mismatch: '地址与配对 Token 不匹配。请重新复制同一台手机的地址和 Token。',
+  unreachable: '无法连接到手机。请确认 Hermes 和手机在同一个局域网，且手机服务已启动。',
+  unsupported: '手机端不支持此配对。请检查手机地址和 App 版本。',
+  wechat_not_ready: '手机微信尚未就绪。请确认手机 App 和微信已启动。',
+  already_paired: '手机已有连接。请核对当前绑定，再决定是否更换。',
+  legacy_pairing: '当前为手动配对，请按原方式管理。',
+  binding_mismatch: '手机微信账号与当前绑定不一致。请核对手机和账号。',
+  disabled: '此部署已禁用 WeChat Native，请先检查服务配置。',
+  pair_limit: '手机已绑定两台 Hermes，请先在不用的那台上解除绑定。',
+  not_paused: '连接状态已变化，请刷新后再试。',
+  forbidden: '手机已取消授权，请重新配对。',
+  expired_cert: '配对证书已过期，请重新配对。',
+  other_active: '另一台 Hermes 正在接收消息，请先在那里关闭消息平台。',
+  rate_limited: '配对尝试过于频繁，请稍后再试。'
+}
+
+function pairingError(error: unknown, fallback: string) {
+  // Never surface a raw transport exception or arbitrary details. The
+  // request body carries a one-use secret, even when the backend is older.
+  const raw = error instanceof Error && 'body' in error ? error.body : undefined
+  if (typeof raw === 'string') {
+    try {
+      const { detail } = JSON.parse(raw)
+      if (typeof detail === 'string' && Object.hasOwn(pairingErrors, detail)) return pairingErrors[detail]
+    } catch { /* fall back to local copy */ }
+  }
+  return fallback
+}
+
+function readStatus(value: PairingStatus): PairingStatus {
+  if (!value || typeof value.paired !== 'boolean' || typeof value.managed !== 'boolean' ||
+      typeof value.restart_required !== 'boolean' || typeof value.enabled !== 'boolean' || typeof value.endpoint !== 'string' ||
+      typeof value.account_id !== 'string') throw new Error()
+  return value
+}
+
+function currentTargetKey(connectionId: string) {
+  const target = $connectionsRegistry.get()?.connections.find(connection => connection.id === connectionId)
+  return target ? connectionTargetKey(target) : ''
+}
+
+// The settings owner and the focused chat can refer to different backends.
+// Keep this panel and its secrets scoped to the same default profile.
+export default function WechatNative({ setup = false }: { setup?: boolean }) {
   const settings = useStore($settingsScopeProfile)
   const pinned = useSettingsOwner()
   const focused = useStore($focusedAgentOwner)
   const ambient = useStore($apiRequestScope)
-  const connection = pinned?.connectionId || ambient.connectionId || 'local'
-  const actual = focused?.connectionId || ambient.connectionId || 'local'
+  const registry = useStore($connectionsRegistry)
+  const route = focused?.connectionId || ambient.connectionId || null
+  const connection = route || 'local'
+  const target = registry?.connections.find(entry => entry.id === connection)
+  const targetKey = target ? connectionTargetKey(target) : ''
   if ((pinned?.profile || settings) !== 'default' || (focused?.profile || ambient.profile || 'default') !== 'default' ||
-      connection !== actual) {
-    return <p className="mt-4 text-xs text-muted-foreground">请在同一连接的主智能体下管理微信好友。</p>
+      (pinned?.connectionId || ambient.connectionId || 'local') !== connection) {
+    return <p className="mt-4 text-xs text-muted-foreground">请在同一连接的主智能体下配置微信。</p>
   }
-  return <Manager key={connection} />
+  return <PairingPanel key={JSON.stringify([route, targetKey])} route={route} setup={setup} targetKey={targetKey} />
+}
+
+function PairingPanel({ route, setup, targetKey }: { route: string | null; setup: boolean; targetKey: string }) {
+  const formId = useId()
+  const addressInput = useRef<HTMLInputElement>(null)
+  const tokenInput = useRef<HTMLInputElement>(null)
+  const generation = useRef(0)
+  const running = useRef(false)
+  const [status, setStatus] = useState<PairingStatus>()
+  const [loading, setLoading] = useState(true)
+  const [unavailable, setUnavailable] = useState(false)
+  const [busy, setBusy] = useState<PairAction>()
+  const [intent, setIntent] = useState<'replace' | 'disconnect'>()
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const gatewayRestarting = useStore($gatewayRestarting)
+
+  const stillTargeted = useCallback(() => {
+    const focus = $focusedAgentOwner.get()
+    const ambient = $apiRequestScope.get()
+    return (focus?.profile || ambient.profile || 'default') === 'default' &&
+      (focus?.connectionId || ambient.connectionId || null) === route &&
+      currentTargetKey(route || 'local') === targetKey
+  }, [route, targetKey])
+
+  const requestStatus = useCallback(async (path = '', body?: object) => {
+    if (!stillTargeted()) throw new Error()
+    const owner: ResolvedOwner = { connectionId: route, profile: 'default' }
+    return readStatus(await hermesApiAs<PairingStatus>(owner, {
+      path: pairingPath + path + '?profile=default',
+      method: body === undefined ? 'GET' : 'POST', body, timeoutMs: body === undefined ? 6000 : 25000
+    }))
+  }, [route, stillTargeted])
+
+  const refresh = useCallback(async () => {
+    if (running.current) return
+    const current = ++generation.current
+    setLoading(true)
+    setError('')
+    try {
+      const next = await requestStatus()
+      if (generation.current !== current || !stillTargeted()) return
+      setStatus(next)
+      setUnavailable(false)
+    } catch {
+      if (generation.current !== current || !stillTargeted()) return
+      setUnavailable(true)
+    } finally {
+      if (generation.current === current) setLoading(false)
+    }
+  }, [requestStatus, stillTargeted])
+
+  useEffect(() => {
+    void refresh()
+    return () => { generation.current++ }
+  }, [refresh])
+
+  // Never repeat a credential operation while waiting for the gateway.
+  useEffect(() => {
+    if (!status?.restart_required || !status.enabled || unavailable || busy || intent) return
+    let remaining = 8
+    const current = generation.current
+    let timer: ReturnType<typeof setTimeout>
+    const poll = async () => {
+      if (running.current || current !== generation.current) return
+      try {
+        const next = await requestStatus()
+        if (!remaining || current !== generation.current || running.current || !stillTargeted()) return
+        if (!next.restart_required) {
+          setStatus(next)
+          setNotice('消息网关已就绪。')
+          return
+        }
+      } catch { /* Keep the manual refresh available. */ }
+      if (--remaining > 0 && current === generation.current) timer = setTimeout(poll, 1500)
+    }
+    timer = setTimeout(poll, 1500)
+    return () => { remaining = 0; clearTimeout(timer) }
+  }, [status, unavailable, busy, intent, requestStatus, stillTargeted])
+
+  async function change(action: PairAction, body?: PairBody) {
+    if (running.current || loading || !stillTargeted() || (action === 'restart' && gatewayRestarting)) return
+    const current = generation.current
+    const scope = route ? { connectionId: route, profile: 'default' } : 'default'
+    const currentTarget = () => generation.current === current && stillTargeted()
+    const success = (next: PairingStatus) => !next.paired ? '已解除绑定。' : !next.enabled ? '微信消息平台已暂停，绑定和管理员设置已保留。' :
+      action === 'switch' ? '微信消息平台已启用。' : '配对成功。请在下方选择或核对管理员。'
+    running.current = true
+    setBusy(action)
+    setNotice('')
+    setError('')
+    try {
+      if (action === 'restart') {
+        // Use the native confirmation. A shared Gateway may be serving other agents.
+        if (!await runGatewayRestart(scope, { confirm: true }) || !currentTarget()) return
+      } else {
+        const next = await requestStatus('/' + action, body ?? {})
+        if (!currentTarget()) return
+        setStatus(next)
+        setUnavailable(false)
+        setIntent(undefined)
+        if (!next.restart_started) {
+          if (!next.restart_required) setNotice(success(next))
+          return
+        }
+        // Observe the backend's safe restart without spawning a second one.
+        setNotice('绑定已保存，正在等待消息网关恢复…')
+        if (!await watchGatewayRestartOutcome(scope) || !currentTarget()) {
+          if (currentTarget()) setNotice('绑定已保存。消息网关恢复后，请刷新状态。')
+          return
+        }
+      }
+      const next = await requestStatus()
+      if (!currentTarget()) return
+      setStatus(next)
+      setUnavailable(false)
+      setNotice(next.restart_required ? '绑定已保存，请稍后刷新状态。' : success(next))
+    } catch (err) {
+      if (!currentTarget()) return
+      setError(pairingError(err, '暂时无法确认结果。请核对手机状态和局域网连接。'))
+      // A request can commit before its response is lost. Read status, never
+      // submit a second mutation or reuse a Token automatically.
+      if (action !== 'restart') {
+        try {
+          const latest = await requestStatus()
+          if (currentTarget()) {
+            setStatus(latest)
+            setUnavailable(false)
+          }
+        } catch { /* leave the last verified status and let the user refresh */ }
+      }
+    } finally {
+      running.current = false
+      if (currentTarget()) setBusy(undefined)
+    }
+  }
+
+  function connect(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (running.current || loading || !stillTargeted() || !tokenInput.current || !addressInput.current) return
+    const token = tokenInput.current.value.trim()
+    const address = addressInput.current.value.trim()
+    // Keep the Token out of React state, caches, URL parameters and storage.
+    tokenInput.current.value = ''
+    if (address && token) void change('connect', { address, token })
+  }
+
+  const showForm = status && ((!status.paired && !status.restart_required) || intent === 'replace') && !unavailable
+  const managed = status?.paired && status.managed
+  const blocked = loading || Boolean(busy)
+  const showManager = busy === undefined && intent === undefined && !status?.restart_required &&
+    ((status?.paired && (status.enabled || !status.managed)) || (!setup && unavailable))
+
+  return (
+    <>
+      <section aria-label="微信连接" className={cn('min-w-0 text-sm text-foreground', !setup && 'mt-5 rounded-xl border border-border bg-background p-4')}>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <Link2 aria-hidden className="size-4 text-primary" />
+          <h4 className="mr-auto font-semibold">微信连接</h4>
+          <span aria-live="polite" className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+            <StatusDot tone={status?.restart_required ? 'warn' : status?.paired && (!status.managed || status.enabled) ? 'good' : 'muted'} />
+            {loading && !status ? '正在检查…' : unavailable ? '状态不可用' : status?.restart_required ? '等待网关应用' :
+              status?.paired ? (status.managed && !status.enabled ? '已暂停' : '已配对') : '未连接'}
+          </span>
+          <Button aria-label="刷新配对状态" disabled={blocked} onClick={() => void refresh()}
+            size="icon-xs" type="button" variant="ghost">
+            <RefreshCw aria-hidden className={loading ? 'animate-spin' : undefined} />
+          </Button>
+        </div>
+        {unavailable && (
+          <p className={'mt-2 ' + caption}>暂时无法读取配对状态。请确认 Hermes 已安装支持 App 配对的 WeChat Native 版本。</p>
+        )}
+        {status?.paired && !unavailable && (
+          <div className="mt-3 grid gap-2 rounded-lg bg-muted/40 p-3 text-xs sm:grid-cols-2">
+            <div className="min-w-0"><p className={caption}>手机地址</p><bdi className="block break-all font-mono">{status.endpoint || '未提供'}</bdi></div>
+            <div className="min-w-0"><p className={caption}>微信绑定标识</p><bdi className="block break-all font-mono">{status.account_id || '由手机确认'}</bdi></div>
+          </div>
+        )}
+        {managed && !unavailable && intent === undefined && (
+          <>
+            <div className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-border p-3">
+              <div className="min-w-0">
+                <label className="text-xs font-medium" htmlFor={formId + '-switch'}>启用消息平台</label>
+                <p className={caption}>关闭后暂停微信收发和定时投递，保留绑定与管理员设置。</p>
+              </div>
+              <Switch checked={status?.enabled === true} disabled={blocked} id={formId + '-switch'}
+                onCheckedChange={enabled => void change('switch', { enabled })} size="xs" />
+            </div>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Button disabled={blocked} onClick={() => setIntent('replace')} size="sm" type="button" variant="outline">重新配对</Button>
+              <Button disabled={blocked} onClick={() => setIntent('disconnect')} size="sm" type="button" variant="ghost">解除绑定</Button>
+            </div>
+          </>
+        )}
+        {status?.paired && !status.managed && !unavailable && <p className={'mt-2 ' + caption}>当前为手动配对。该连接仍可继续使用。</p>}
+        {intent === 'disconnect' && (
+          <div className="mt-3 grid gap-2 rounded-lg bg-muted/50 p-3">
+            <p className={caption}>解绑后此 Hermes 将停止收发微信。Hermes 已有会话和智能体会保留。</p>
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button disabled={blocked} onClick={() => setIntent(undefined)} size="sm" type="button" variant="ghost">取消</Button>
+              <Button disabled={blocked} loading={busy === 'disconnect'} onClick={() => void change('disconnect')}
+                size="sm" type="button" variant="destructive">确认解绑</Button>
+            </div>
+          </div>
+        )}
+        {showForm && (
+          <form autoComplete="off" className="mt-3 grid gap-3" onSubmit={connect}>
+            <p className={caption}>{intent === 'replace'
+              ? '新连接会替换此 Hermes 的现有绑定。若更换微信账号，需重新核对管理员和好友授权。'
+              : '打开手机 App，点「生成配对 Token」，再填写下方信息。'}</p>
+            <div className="grid min-w-0 gap-2 sm:grid-cols-2">
+              <label className="grid min-w-0 gap-1.5 font-medium" htmlFor={formId + '-address'}>
+                手机地址
+                <Input id={formId + '-address'} className="w-full min-w-0 font-mono" dir="ltr" disabled={blocked}
+                  maxLength={64} placeholder="从手机 App 复制地址" ref={addressInput} required type="text" />
+              </label>
+              <label className="grid min-w-0 gap-1.5 font-medium" htmlFor={formId + '-token'}>
+                一次性配对 Token
+                <Input id={formId + '-token'} className="w-full min-w-0 font-mono" dir="ltr" disabled={blocked}
+                  maxLength={200} placeholder="从手机 App 粘贴" ref={tokenInput} required type="password" />
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className={caption}>Token 5 分钟内有效，只能使用一次。</p>
+              <div className="ml-auto flex flex-wrap gap-2">
+                {intent === 'replace' && <Button disabled={blocked} onClick={() => setIntent(undefined)} type="button" variant="ghost">取消</Button>}
+                <Button disabled={blocked} loading={busy === 'connect'} type="submit">
+                  {intent === 'replace' ? '确认重新配对' : '连接微信'}
+                </Button>
+              </div>
+            </div>
+          </form>
+        )}
+        {status?.restart_required && !unavailable && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg bg-muted/50 px-3 py-2">
+            <p className={'mr-auto ' + caption}>正在等待网关应用设置。若一直未生效，可重启网关，共享渠道会短暂断开。</p>
+            <Button disabled={blocked || gatewayRestarting} loading={busy === 'restart'} onClick={() => void change('restart')}
+              size="sm" type="button" variant="outline">重启消息网关</Button>
+          </div>
+        )}
+        {error && <p className="mt-3 text-xs text-destructive" role="alert">{error}</p>}
+        {notice && <p className="mt-3 text-xs text-primary" role="status">{notice}</p>}
+      </section>
+      {showManager && <Manager key={status?.account_id || 'legacy'} />}
+    </>
+  )
 }
 
 function Manager() {
@@ -365,7 +654,7 @@ function Manager() {
     <section aria-label="微信好友授权" className="mt-5 min-w-0 rounded-xl border border-border bg-background p-4 text-sm text-foreground">
       <div className="flex flex-wrap items-center gap-2">
         <ShieldCheck aria-hidden className="size-4 text-primary" />
-        <h4 className="mr-auto font-semibold">好友授权</h4>
+        <h4 className="mr-auto font-semibold">{state && !state.admin ? '选择管理员' : '好友授权'}</h4>
         {state && (
           <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
             <span className={state.online ? 'size-2 rounded-full bg-emerald-500' : 'size-2 rounded-full bg-muted-foreground'} />

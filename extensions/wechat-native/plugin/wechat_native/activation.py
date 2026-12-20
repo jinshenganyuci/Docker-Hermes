@@ -3,10 +3,18 @@ import json
 import os
 from pathlib import Path
 import stat
+from . import pairing_manager as manager
 
 
 def enabled():
-    if os.getenv("WN_ENABLED") != "1":
+    try:
+        rec = manager.current()
+        if rec is not None:
+            if not rec['enabled'] or os.environ.get('WN_ENABLED', '1') != '1':
+                return False
+        elif os.getenv('WN_ENABLED') != '1':
+            return False
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, manager.Problem, manager.client.PairingError):
         return False
     # Hermes normally gates user plugins on plugins.enabled. Check the native
     # platform switch too, before importing the adapter or reading credentials.
@@ -33,8 +41,11 @@ def pairing():
     if (home != get_process_hermes_home() or home != get_default_hermes_root()
             or str(home) != os.environ.get("WN_OWNER_HOME")):
         raise ValueError("invalid owner profile")
-    device = Path(os.environ["WN_DEVICE"])
-    state = Path(os.environ["WN_STATE"])
+    rec = manager.current()
+    if rec is not None and not rec['enabled']:
+        raise ValueError("disabled")
+    device = rec['device'] if rec else Path(os.environ['WN_DEVICE'])
+    state = rec['state'] if rec else Path(os.environ['WN_STATE'])
     if device == state or device in state.parents or state in device.parents:
         raise ValueError("separate device and state directories required")
     for path in (device, state):
@@ -48,7 +59,9 @@ def pairing():
                 or info.st_uid != os.geteuid() or info.st_mode & (0o077 if name == "client.key" else 0o022)):
             raise ValueError("unsafe pairing file")
     binding = json.loads((device / "binding.json").read_text(encoding="utf-8"))
-    return home, state, Phone(os.environ["WN_ENDPOINT"], device, binding)
+    phone = Phone(rec['endpoint'] if rec else os.environ['WN_ENDPOINT'], device, binding)
+    phone.enrollment = rec
+    return home, state, phone
 
 
 def configured(*_):
@@ -57,6 +70,6 @@ def configured(*_):
     from .phone import PhoneError
     try:
         pairing()
-    except (KeyError, OSError, ValueError, RuntimeError, PhoneError):
+    except (KeyError, OSError, ValueError, RuntimeError, TypeError, PhoneError, manager.Problem, manager.client.PairingError):
         return False
     return True

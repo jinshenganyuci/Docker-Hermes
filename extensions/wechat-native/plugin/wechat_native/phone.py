@@ -126,6 +126,26 @@ class Phone:
         except _IO_ERRORS:
             raise PhoneError(0, "tls_configuration") from None
 
+    enrollment = None
+
+    def _active(self):
+        if self.enrollment is None:
+            return True
+        from .pairing_manager import current
+        try:
+            rec = current()
+            return rec is not None and rec['enabled'] and rec['generation'] == self.enrollment['generation']
+        except Exception:
+            return False
+
+    def refresh_certificate(self):
+        rec = self.enrollment
+        if rec and self._active():
+            from .pairing_client import renew
+            if renew(rec['endpoint'], rec['device']):
+                refreshed = Phone(rec['endpoint'], rec['device'], self.binding)
+                self._ctx = refreshed._ctx
+
     @property
     def binding(self) -> dict:
         return self._binding.copy()
@@ -137,6 +157,8 @@ class Phone:
     @contextmanager
     def _response(self, method, path, *, body=None, headers=None, expected=200, stream=False,
                   binary=False, timeout=12):
+        if not self._active():
+            raise PhoneError(403, "disabled")
         mime = "text/event-stream" if stream else "application/json"
         if binary:
             mime = "application/octet-stream"
