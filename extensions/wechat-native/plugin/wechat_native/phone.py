@@ -6,6 +6,9 @@ Media bytes may resume independently of delivery.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import hashlib
+import hmac
 import http.client
 import json
 import re
@@ -78,6 +81,23 @@ def _people(ids):
              and all(isinstance(x, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", x) for x in ids)
              and len(set(ids)) == len(ids), "invalid_people")
     return ids
+
+
+def _delivery_signature(secret: bytes, key: str, body: dict) -> str:
+    """The paired daemon authenticates these same UTF-8 fields before granting a permit."""
+    binding, proof = body["binding"], body["delivery"]
+    target, content = body["target"], body["content"]
+    expires = datetime.fromisoformat(body["deadline"].replace("Z", "+00:00"))
+    _require(expires.tzinfo == timezone.utc and expires.microsecond == 0
+             and isinstance(secret, bytes) and len(secret) == 32, "invalid_delivery")
+    fields = ["wn-delivery-v1", binding["ledger_id"], binding["installation_id"], binding["account_id"],
+              str(binding["binding_epoch"]), key, proof["channel"], proof["owner_id"],
+              proof.get("origin_event_id", ""), proof.get("confirmation", ""), target["type"], target["id"],
+              content["type"], hashlib.sha256(content.get("text", "").encode()).hexdigest(),
+              content.get("media_id", ""), content.get("sha256", ""), str(int(expires.timestamp())),
+              body.get("offline_policy", "reject"), body.get("depends_on_action_id", "")]
+    _require(all(isinstance(v, str) and "\n" not in v and "\r" not in v for v in fields), "invalid_delivery")
+    return hmac.digest(secret, "\n".join(fields).encode(), "sha256").hex()
 
 
 class Phone:
@@ -375,6 +395,23 @@ class Phone:
                      and content["text"].strip() and len(content["text"]) <= 8000, "invalid_request")
         return self._action(self._json("POST", "actions", expected=202, headers=_key(key),
                                       body={**request, "binding": self._binding}))
+
+    def submit_delivery(self, key: str, request: dict, *, channel: str, owner_id: str,
+                        origin_event_id: str, confirmation: str, secret: bytes) -> dict:
+        """The caller commits its unique send permit first. Neither body nor key is retained here."""
+        self._check(request.get("binding"))
+        _require(request.get("action") == "send" and "reply_to_event_id" not in request
+                 and "delivery" not in request and channel in ("owner_dm", "webui", "cron")
+                 and request["content"]["type"] in ("text", "image", "native_gif", "file", "video"),
+                 "invalid_delivery")
+        proof = {"channel": channel, "owner_id": owner_id}
+        if origin_event_id:
+            proof["origin_event_id"] = origin_event_id
+        if confirmation:
+            proof["confirmation"] = confirmation
+        body = {**request, "delivery": proof}
+        proof["signature"] = _delivery_signature(secret, key, body)
+        return self.submit(key, body)
 
     def by_key(self, key: str) -> dict | None:
         try:

@@ -18,7 +18,8 @@ runner=(docker run --rm --security-opt no-new-privileges --entrypoint /bin/bash 
 offline=("${runner[@]}" --network none -v "$extension:/extension:ro")
 # Reject drift before downloading web dependencies. The input image never changes.
 "${offline[@]}" "$image" -ec '
-    python3 -B /extension/ui/apply.py apps/desktop'
+    python3 -B /extension/ui/apply.py apps/desktop
+    python3 -B /extension/runtime/cron_patch.py /opt/hermes /tmp/check'
 # Only the pristine image resolves the frozen upstream dependency graph. The
 # directory is disposable and contains no phone, account or plugin configuration.
 if [[ -n ${WN_DEPS_DIR:-} ]]; then
@@ -45,6 +46,7 @@ fi
     -e "OUTPUT_OWNER=$(id -u):$(id -g)" "$image" -ec '
     set -eu
     if ! command -v pnpm >/dev/null; then export PATH=/deps:$PATH; fi
+    python3 -B /extension/runtime/cron_patch.py /opt/hermes /output/runtime
     mkdir -p .build/webapp-workspace
     tar -xf /deps/deps.tar -C .build/webapp-workspace
     python3 -B /extension/ui/apply.py apps/desktop

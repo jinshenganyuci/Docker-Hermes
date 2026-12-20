@@ -1,6 +1,8 @@
 """Mounted under the authenticated Hermes dashboard. No separate web listener."""
 import importlib.util
+import os
 from pathlib import Path
+import re
 import sys
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -16,6 +18,7 @@ if package not in sys.modules:
 from _wn_dashboard.service import Service, AccessError, PhoneError
 from _wn_dashboard.access import _person, _label
 from _wn_dashboard.activation import enabled, configured
+from _wn_dashboard.dispatch import owner_id
 
 
 def scope(request: Request, response: Response):
@@ -52,6 +55,10 @@ class Assignment(Person):
 class FriendLookup(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     q: str = Field(min_length=1, max_length=128)
+
+
+class Lookup(FriendLookup):
+    cursor: str = Field(default="", max_length=256)
 
 
 class MCPDecision(BaseModel):
@@ -98,6 +105,30 @@ def contacts(change: FriendLookup):
             items.append({"target": {"type": "contact", "id": target["id"]}, "is_friend": True,
                           "nickname": _label(row.get("nickname")), "remark": _label(row.get("remark"))})
     return {"items": items}
+
+
+@router.post("/delivery/targets")
+def delivery_targets(change: Lookup):
+    if not change.q.strip() or any(ord(c) < 32 for c in change.q):
+        raise HTTPException(400, "请提供好友或群聊搜索词")
+    service = Service()
+    admin = owner_id(service)
+    page = service.phone.contacts(change.q.strip(), cursor=change.cursor, limit=50)
+    items = []
+    for row in page["items"]:
+        target = row["target"]
+        kind, ident = target.get("type"), target.get("id")
+        friend = kind == "contact" and _person(ident) and row.get("is_friend") is True
+        room = kind == "room" and isinstance(ident, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}@chatroom", ident)
+        if friend or room:
+            items.append({"target": {"type": kind, "id": ident}, "is_friend": friend,
+                          "nickname": _label(row.get("nickname")), "remark": _label(row.get("remark"))})
+    if not admin or owner_id(service) != admin:
+        raise HTTPException(403, "管理员已变更")
+    result = {"items": items, "restricted": os.environ.get("WN_DELIVERY_SCOPE") != "confirmed"}
+    if page.get("next_cursor"):
+        result["next_cursor"] = page["next_cursor"]
+    return result
 
 
 @router.post("/owner")

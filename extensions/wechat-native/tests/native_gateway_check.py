@@ -41,6 +41,18 @@ FAVORITES_CASES = {
     FAVORITES_QUERY: ("query", {"action": "search", "q": "FAVORITES_QUERY"}, "FAVORITES_RESULT", "FAVORITES_QUERY_OK"),
     FAVORITES_WRITE: ("write", {"action": "add_text", "text": "FAVORITES_WRITE"}, "322", "FAVORITES_WRITE_OK"),
 }
+SEND_TOOL = "wechat_send"
+SEND_OWNER = "用微信给我发消息：DELIVERY_SELF"
+SEND_HELPER = "给文件传输助手发消息：DELIVERY_HELPER"
+SEND_OTHER = "用微信给小李发消息：DELIVERY_OTHER"
+SEND_CASES = {
+    SEND_OWNER: ("owner", {"action": "send", "target": "我", "text": "DELIVERY_SELF"}),
+    SEND_HELPER: ("helper", {"action": "send", "target": "文件传输助手", "text": "DELIVERY_HELPER"}),
+    SEND_OTHER: ("other", {"action": "send", "target": "小李", "text": "DELIVERY_OTHER"}),
+}
+ROUTINE_TOOL = "cronjob_manage"
+ROUTINE_REQUEST = "两小时后提醒我一次：DELIVERY_ONCE"
+ROUTINE_NAME = "DELIVERY_ONCE"
 
 
 class Attachment(NamedTuple):
@@ -184,6 +196,49 @@ def model_endpoint(key, media):
                     }])
                 else:
                     choice["message"]["content"] = "FAVORITES_DENIED"
+            elif primary and str(users[-1]).endswith(ROUTINE_REQUEST):
+                # Exercise the model-facing native tool and its default delivery
+                # policy. Neither a destination nor an origin is supplied here.
+                call_id = "call_create_once"
+                last_user = max(i for i, message in enumerate(messages) if message.get("role") == "user")
+                results = [str(m.get("content")) for m in messages[last_user + 1:]
+                           if m.get("role") == "tool" and m.get("tool_call_id") == call_id]
+                if results:
+                    created = all(field in results[-1] for field in ("job_id", ROUTINE_NAME, PLATFORM))
+                    choice["message"]["content"] = "DELIVERY_ONCE_CREATED" if created else "DELIVERY_ONCE_DENIED"
+                elif ROUTINE_TOOL in tools or "tool_call" in tools:
+                    args = {"action": "create", "schedule": "in 2h", "name": ROUTINE_NAME, "prompt": ROUTINE_NAME}
+                    name = ROUTINE_TOOL if ROUTINE_TOOL in tools else "tool_call"
+                    if name == "tool_call":
+                        args = {"calls": [{"name": ROUTINE_TOOL, "arguments": args}]}
+                    choice["finish_reason"] = "tool_calls"
+                    choice["message"].update(content=None, tool_calls=[{
+                        "id": call_id, "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(args)},
+                    }])
+                else:
+                    choice["message"]["content"] = "DELIVERY_ONCE_DENIED"
+            elif primary and (send := next((case for prompt, case in SEND_CASES.items()
+                                           if str(users[-1]).endswith(prompt)), None)):
+                operation, arguments = send
+                call_id = "call_send_" + operation
+                last_user = max(i for i, message in enumerate(messages) if message.get("role") == "user")
+                if any(m.get("role") == "tool" and m.get("tool_call_id") == call_id
+                       for m in messages[last_user + 1:]):
+                    # The adapter's verified receipt/card must replace the model's text.
+                    choice["message"]["content"] = "DELIVERY_MODEL_UNVERIFIED_REPLY"
+                elif SEND_TOOL in tools or ("tool_call" in tools and SEND_TOOL in str(users[-1])):
+                    name = SEND_TOOL if SEND_TOOL in tools else "tool_call"
+                    modeled_args = (arguments if name == SEND_TOOL else
+                                    {"calls": [{"name": SEND_TOOL, "arguments": arguments}]})
+                    choice["finish_reason"] = "tool_calls"
+                    choice["message"].update(content=None, tool_calls=[{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(modeled_args)},
+                    }])
+                else:
+                    choice["message"]["content"] = "DELIVERY_DENIED"
             self.respond({"id": "chatcmpl-local", "object": "chat.completion", "model": model,
                           "created": int(time.time()), "choices": [choice],
                           "usage": {"prompt_tokens": 50, "completion_tokens": 8, "total_tokens": 58}},
@@ -435,6 +490,79 @@ async def exercise_favorites(turn, phone, calls):
     assert "action" not in query and query["q"] == "FAVORITES_QUERY"
 
 
+async def exercise_proactive(turn, phone, calls):
+    for index, (prompt, target, marker) in enumerate(
+        ((SEND_OWNER, "admin", "DELIVERY_SELF"), (SEND_HELPER, "filehelper", "DELIVERY_HELPER")), start=1
+    ):
+        first = len(calls)
+        answer = await turn("admin", prompt)
+        assert "微信已确认发送" in answer and target in answer and "DELIVERY_MODEL_UNVERIFIED_REPLY" not in answer, answer
+        assert len(phone.deliveries) == index and len(calls) == first + 2
+        assert phone.deliveries[-1]["target"] == {"type": "contact", "id": target}
+        assert phone.deliveries[-1]["content"] == {"type": "text", "text": marker}
+
+    first = len(calls)
+    answer = await turn("admin", SEND_OTHER)
+    assert all(term in answer for term in ("微信发送确认单", "工程部", "小李", "wxid_li", "DELIVERY_OTHER"))
+    match = re.search(r"确认发送 ([0-9a-f]{8})", answer)
+    assert match and "DELIVERY_MODEL_UNVERIFIED_REPLY" not in answer
+    code = match[1]
+    assert len(calls) == first + 2 and code not in calls[-1][3] and len(phone.deliveries) == 2
+
+    first, uploads = len(calls), len(phone.uploads)
+    assert "已取消" in await turn("admin", "取消发送 " + code)
+    assert "确认单无效" in await turn("admin", "确认发送 " + code)
+    assert len(calls) == first and len(phone.deliveries) == 2 and len(phone.uploads) == uploads
+    for sender, room in (("admin", True), ("alice", False), ("alice", True)):
+        first = len(calls)
+        assert await turn(sender, SEND_OWNER, room=room, mention=room) == "DELIVERY_DENIED"
+        assert len(calls) == first + 1 and SEND_TOOL not in calls[-1][4]
+        assert len(phone.deliveries) == 2 and len(phone.uploads) == uploads
+
+
+async def exercise_routine(turn, phone, service, calls, home, friend):
+    from cron import jobs
+    from wechat_native import routines
+
+    assert hasattr(jobs, "_bind_wn_routine"), "Mount the pinned cron overlay for the offline gateway check"
+    assert jobs._current_cron_store().cron_dir.resolve() == home / "cron"
+
+    def reminders(profile):
+        with jobs.use_cron_store(profile):
+            return [job for job in jobs.load_jobs() if job.get("name") == ROUTINE_NAME]
+
+    assert not reminders(home) and not reminders(friend)
+    start = len(calls)
+    delivered = len(phone.deliveries)
+    try:
+        answer = await turn("admin", ROUTINE_REQUEST)
+        assert answer == "DELIVERY_ONCE_CREATED", (answer, [sorted(row[4]) for row in calls[start:]])
+        assert len(calls) == start + 2 and calls[start][1] == "admin"
+        job, = reminders(home)
+        assert not reminders(friend)
+        assert job["schedule"]["kind"] == "once" and job["repeat"] == {"times": 1, "completed": 0}
+        assert job["enabled"] and job["next_run_at"] and job["prompt"] == ROUTINE_NAME
+        assert job["deliver"] == PLATFORM and routines._target(job) == "owner"
+        assert re.fullmatch(r"[a-f0-9]{64}", job[routines._AUTH])
+        assert job[routines._AUTH] == routines._tag(service, "admin", "admin", job)
+        assert job[routines._AUTH] != routines._tag(service, "admin", "filehelper", job)
+        assert job[routines._AUTH] != routines._tag(service, "admin", "admin", {**job, "prompt": "changed"})
+        assert job[routines._AUTH] not in calls[-1][3], "A routine lock was exposed to the model"
+
+        for sender, room in (("admin", True), ("alice", False), ("alice", True)):
+            answer = await turn(sender, ROUTINE_REQUEST, room=room, mention=room)
+            assert answer == "DELIVERY_ONCE_DENIED"
+            assert calls[-1][1] == sender and ROUTINE_TOOL not in calls[-1][4]
+            assert reminders(home) == [job] and not reminders(friend)
+        assert len(phone.deliveries) == delivered, "A future reminder was delivered immediately"
+    finally:
+        for profile in (home, friend):
+            with jobs.use_cron_store(profile):
+                for job in reminders(profile):
+                    assert jobs.remove_job(job["id"])
+        assert not reminders(home) and not reminders(friend)
+
+
 async def exercise(runner, phone, service, home, state, url, key, calls):
     adapter = next(adapter for p, adapter in runner.adapters.items() if p.value == PLATFORM)
 
@@ -558,6 +686,8 @@ async def exercise(runner, phone, service, home, state, url, key, calls):
     await exercise_media(turn, phone, calls, home, friend)
     await exercise_phase_two(turn, phone, calls, home, friend, runner)
     await exercise_favorites(turn, phone, calls)
+    await exercise_proactive(turn, phone, calls)
+    await exercise_routine(turn, phone, service, calls, home, friend)
     assert "已撤销" in await turn("admin", "/撤销 alice")
     await turn("alice", "WXCHECK_REVOKED_1", ignored=True)
     await turn("alice", "gif", attachment=True, ignored=True)
@@ -583,7 +713,7 @@ async def exercise(runner, phone, service, home, state, url, key, calls):
 async def run(home, state, url, key, calls, media):
     from test_hermes import Synthetic
     from wechat_native import register
-    from wechat_native.phone import Phone, PhoneError
+    from wechat_native.phone import Phone, PhoneError, _delivery_signature
     from wechat_native.service import Service
     from gateway.config import GatewayConfig, Platform, PlatformConfig
     from gateway.platform_registry import PlatformEntry, platform_registry
@@ -633,7 +763,41 @@ async def run(home, state, url, key, calls, media):
             self.transcripts = []
             self.favorite_queries = []
             self.favorite_adds = []
+            self.deliveries = []
             self.transcript = TranscriptLink(self).transcript
+
+        def add(self, *args, **kwargs):
+            event = super().add(*args, **kwargs)
+            body = event["data"].get("text") or ""
+            if "DELIVERY_" in body or re.match(r"(?:选择|确认|取消)发送 ", body):
+                event["event_id"] = f"{event['seq']:048x}"
+            return event
+
+        def contacts(self, q, cursor, limit):
+            if q in ("小李", "wxid_li"):
+                assert not cursor
+                return {"binding": self.binding, "items": [{"target": {"type": "contact", "id": "wxid_li"},
+                                                            "nickname": "小李", "remark": "工程部",
+                                                            "is_friend": True}]}
+            return super().contacts(q, cursor, limit)
+
+        submit_delivery = Phone.submit_delivery
+
+        def _check(self, binding):
+            assert binding == self.binding
+
+        def submit(self, key, request):
+            if "delivery" not in request:
+                return super().submit(key, request)
+            assert request["target"] in ({"type": "contact", "id": "admin"},
+                                         {"type": "contact", "id": "filehelper"})
+            proof = request["delivery"]
+            assert proof["channel"] == "owner_dm" and proof["owner_id"] == "admin"
+            assert proof["origin_event_id"] == self.events[-1]["event_id"] and "confirmation" not in proof
+            secret = bytes.fromhex((Path(os.environ["WN_DEVICE"]) / "delivery.key").read_text())
+            assert proof["signature"] == _delivery_signature(secret, key, request)
+            self.deliveries.append(request)
+            return {"action_id": f"signed-{len(self.deliveries)}", "binding": self.binding, "state": "sent"}
 
         def attachment(self, sender, key, *, replay=False):
             if replay:
@@ -741,12 +905,13 @@ def main():
         home, state, device = root / ".hermes", root / "state", root / "device"
         for directory in (home, state, device):
             directory.mkdir()
+        (device / "delivery.key").write_text(secrets.token_hex(32))
         env = {k: os.environ[k] for k in ("PATH", "VIRTUAL_ENV", "LANG", "PYTHONPATH") if k in os.environ}
         # We create GatewayRunner directly. Match run_bootstrap's presence
         # marker, which the native cronjob_manage registration requires.
         env.update(HOME=tmp, HERMES_HOME=str(home), WN_ENABLED="1", WN_OWNER_HOME=str(home), WN_STATE=str(state),
                    WN_DEVICE=str(device), WN_ENDPOINT="https://127.0.0.1:1", WN_LIVE_SCOPE="authorized",
-                   HERMES_EXEC_ASK="1",
+                   HERMES_EXEC_ASK="1", WN_CRON_HOME="owner",
                    HERMES_DISABLE_LAZY_INSTALLS="1", TOKENIZERS_PARALLELISM="false",
                    NO_PROXY="127.0.0.1,localhost")
         key = secrets.token_hex(24)
@@ -757,7 +922,8 @@ def main():
             asyncio.run(run(home, state, url, key, calls, media))
     print("PASS: real gateway, isolated profiles and memory, native credential sharing, /model, /new, revocation, "
           "native JPEG/PNG/GIF bytes, UTF-8 documents, ordered MEDIA actions, "
-          "native WeChat transcripts with text replies, quote, H.264 and private favorites")
+          "native WeChat transcripts with text replies, quote, H.264, private favorites, "
+          "proactive sends, signed native one-shot reminder, confirmation isolation and profile boundaries")
 
 
 if __name__ == "__main__":
