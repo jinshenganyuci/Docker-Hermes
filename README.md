@@ -17,12 +17,19 @@ docker compose up -d --pull never
 打开 [本机中文面板](http://127.0.0.1:9120/)，在对话的右侧选择「屏幕」。宿主机仅监听回环地址，公网使用需要配置 HTTPS 反向代理和 WebSocket。数据仅保存在同目录下的 `./data` 和 `./workspace`。已有实例请跳过初始化，先冷备，参阅[部署、迁移与故障恢复](docs/DEPLOY.md)。
 
 - 镜像地址为 `ghcr.io/jinshenganyuci/docker-hermes:latest`。可通过 `HERMES_IMAGE` 指定完整镜像及标签，或用摘要锁定版本。
-- 版本标签示例为 `v1.0.4-full-r3`，另提供 `sha-<前 12 位提交号>`。上游更新可重用项目提交，建议生产环境锁定镜像摘要。
+- 版本标签示例为 `v1.0.8-full-r3`，另提供 `sha-<前 12 位提交号>`。上游更新可重用项目提交，建议生产环境锁定镜像摘要。
 - 使用其他版本的外挂补丁时，先移除覆盖 `/opt/hermes` 下 Python 文件的旧挂载。新镜像内置补丁，运行时不需要源码、域名白名单或额外的速度开关。
 
-## 可选微信扩展
+## 内置 WeChat Native
 
-[WeChat Native](extensions/wechat-native/README.md) 通过已配对的手机连接原生 Gateway。扩展默认关闭，需要单独准备兼容版本。基础镜像和原有启动命令均不加载它。使用官方 Weixin 的用户可以继续沿用现有配置。
+微信通道、中文管理页、主动发送确认和原生例行任务投递已随镜像分发。使用原有基础 Compose 的实例，可在备份后直接升级，保留现有 `./data` 与 `./workspace`。无需克隆仓库、编译前端或另挂插件。
+
+```bash
+docker compose pull hermes && docker compose up -d hermes
+docker compose exec -T hermes cat /opt/hermes/.wechat-native-builtin  # 应输出 1
+```
+
+微信默认关闭。主档案打开「连接 → 消息平台 → WeChat Native」可查看[首次配对说明](extensions/wechat-native/README.md)。首次使用需要兼容的手机端、配对文件和明确授权，主动发送与例行任务投递还需独立的投递密钥。官方 Weixin 和原有定时任务可继续使用。旧版外挂用户请按文档保留设备与账本，移除旧的程序挂载后再升级。
 
 ## 功能
 
@@ -151,7 +158,7 @@ docker run --rm --network none --user hermes --tmpfs /opt/data:uid=10000,gid=100
 
 | 模式 | 行为 |
 | --- | --- |
-| `release` | 常规构建。两种架构测试都通过后上传已验证镜像并核对多架构清单 |
+| `release` | 常规构建。两个原生架构的速度、微信插件发现、离线 Gateway 和投递测试都通过后上传已验证镜像并核对多架构清单 |
 | `check` | 仅执行官方基底预检、双架构构建和测试，不访问 AI 或发布 |
 | `repair-drill` | 临时模拟上游校验失败，真实调用修复服务并在独立环境重测。会产生 API 用量，不开 PR，不发布 |
 

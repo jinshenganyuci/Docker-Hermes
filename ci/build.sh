@@ -26,4 +26,8 @@ if ! docker run "${opts[@]}" -e TEST_IN_RAM=1 --entrypoint python -i "$target" -
 fi
 grep -Fx 'PASS mock HTTP 216 requests, 9 models' "$RUNNER_TEMP/runtime.log"
 grep -Fx VERIFIED "$RUNNER_TEMP/runtime.log"
+# Keep extension failures out of the speed-only repair path.
+echo WECHAT_NATIVE_CHECK_BEGIN
+bash extensions/wechat-native/scripts/check.sh --local-image "$target"
+echo WECHAT_NATIVE_CHECK_PASSED
 echo "Validated linux/$ARCH at $DIGEST"

@@ -37,7 +37,8 @@ def verify_images(image, entries, version, sha, base):
         expected = {"org.opencontainers.image.revision": sha,
                     "org.opencontainers.image.version": version,
                     "org.opencontainers.image.base.digest": base,
-                    "local.hermes.tiers": "all-v3"}
+                    "local.hermes.tiers": "all-v3",
+                    "local.hermes.wechat-native": "builtin-v1"}
         if not expected.items() <= config["config"]["Labels"].items():
             raise ValueError("Image provenance mismatch")
 

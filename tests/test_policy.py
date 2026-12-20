@@ -29,12 +29,14 @@ class PolicyTests(unittest.TestCase):
         raw=json.dumps({"manifests":[{"platform":{"os":"linux","architecture":a},"digest":"sha256:"+c*64}
                          for a,c in [("amd64","a"),("arm64","b")]]}).encode()
         digest="sha256:"+resolve.hashlib.sha256(raw).hexdigest()
-        def child(arch, rev="test"):
+        def child(arch, rev="test", wechat="builtin-v1"):
             return json.dumps({"os":"linux","architecture":arch,"config":{"Labels":{
                 "org.opencontainers.image.base.digest":digest, "org.opencontainers.image.revision":rev,
-                "org.opencontainers.image.version":"v1.0.4-full-r3","local.hermes.tiers":"all-v3"}}}).encode()
+                "org.opencontainers.image.version":"v1.0.4-full-r3","local.hermes.tiers":"all-v3",
+                "local.hermes.wechat-native":wechat}}}).encode()
         pr={"head":{"repo":{"full_name":"Owner/Example"},"ref":"repair/v1.0.4-"+digest[7:23]+"-314-2"}}
         for arm,prs,want in ((child("arm64"),None,"false"),(child("arm64","old"),[],"true"),
+                             (child("arm64",wechat=""),[],"true"),
                              (child("amd64"),[],"true"),(child("arm64","old"),[pr],"false")):
             with TemporaryDirectory() as tmp:
                 f=Path(tmp)/"result"

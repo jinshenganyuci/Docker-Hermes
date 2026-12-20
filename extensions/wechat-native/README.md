@@ -1,6 +1,6 @@
 # WeChat Native
 
-这是 Hermes Gateway 的可选个人微信通道。它使用独立的平台标识 `wechat_native`，复用启动智能体的模型、速度、会话、记忆和工具。官方 Weixin 和其他渠道可以照常使用。只使用根目录的 `compose.yaml` 时不会挂载此扩展。安装扩展不需要更换数据库、增加容器或开放新端口。
+这是 Hermes Gateway 的可选个人微信通道。它使用独立的平台标识 `wechat_native`，复用启动智能体的模型、速度、会话、记忆和工具。官方 Weixin 和其他渠道可以照常使用。插件、Webapp 和调度逻辑已内置，默认关闭。沿用现有 Compose、数据库、容器和端口。
 
 ## 适用范围
 
@@ -11,35 +11,30 @@
 - 自动创建好友档案使用 Hermes 原生的提供方及模型继承，并勾选共享密钥和账户。Hermes 按原生规则镜像可共享的服务凭据并共享登录账户，可能包含模型以外的服务凭据。新档案可能使用主账户额度。轮换后请按 Hermes 的规则核对已有档案。插件不自行复制密钥。
 - 好友的会话、记忆、档案、工具和 MCP 审批独立。每人使用不同的专属档案。不要绑定存有其他人历史记录的档案。自动创建时从空工具集开始，手工档案也要通过权限检查。禁止终端、文件、代码执行、电脑操作、例行任务、连接、委派、浏览器和外部插件。MCP 须逐个审核，使用独立凭据。共享服务账户不等于操作系统级隔离。
 
-## 准备版本
+## 内置版升级
 
-在 Linux Docker Engine 和 Compose v2 环境下，先按[原部署说明](../../docs/DEPLOY.md)完成基础安装。保留整个 `extensions/wechat-native/` 目录，以下命令从包含根 Compose 文件的目录执行。已有实例不要重新初始化。
-
-选择完整的 Docker-Hermes 镜像摘要。兼容性检查覆盖 Docker-Hermes v1.0.4-full-r3 和官方 Desktop v1.0.8。精确的测试摘要见[独立检查](../../.github/workflows/wechat-native.yml)。上游基线通过不代表任意派生镜像或后续版本均可用。下面示例为已发布的 v1.0.4-full-r3。
+先按[部署说明](../../docs/DEPLOY.md)备份已有实例，尤其是 `./data` 和工作区。使用基础 Compose、跟踪 `latest` 的实例，在原部署目录执行以下命令。固定旧摘要的实例须先选用带内置标记的新版镜像。已有实例不要重复初始化。
 
 ```bash
-ext=extensions/wechat-native
-image=ghcr.io/jinshenganyuci/docker-hermes@sha256:2380d81d3f59a44a1e078062b2ccb91639318c006e18c9cef32d2f3f08bf4b9a
-release=wechat-01
-docker pull "$image"
-bash "$ext/scripts/check.sh" "$image"
-bash "$ext/scripts/prepare.sh" "$image" "$release"
-python3 -B "$ext/tests/check_release.py" "$release"
+docker compose pull hermes && docker compose up -d hermes
+docker compose exec -T hermes cat /opt/hermes/.wechat-native-builtin
+docker compose ps hermes
 ```
 
-检查在断网容器中运行，使用临时证书、模拟手机和本地模拟模型。准备脚本校验上游源文件摘要，在一次性容器中按上游锁文件下载构建依赖，然后断网编译管理页和绿色会话图标。只把运行文件放到 `./wechat-native-private/releases/<版本名>/`。脚本不会重启服务、改写已准备的版本或读取用户的配对目录。若有源码不匹配，保留上一对镜像与扩展，不要跳过校验。
+输出 `1` 表示插件和管理界面已内置。无需执行 `prepare.sh`、安装 Node 或增加代码挂载。单独执行 `pull` 不会替换运行中的容器。未配对时可在主档案「连接 → 消息平台」展开 WeChat Native 的首次设置说明。
 
-## 配对与启动
+## 首次配对
 
-1. 冷备 `./data/`、`./workspace/` 及已有的 `./wechat-native-private/`。在维护窗口中停止同一手机的旧消费者，核对最后 ACK、未完成动作、绑定代次和权限。每个手机绑定只运行一个消费者。多实例会竞争游标和手机端授权名单。
-2. 以容器用户为属主创建独立目录。以下命令用于全新配对，示例 UID/GID 与根 Compose 一致。
+1. 先核对手机身份、绑定代次和上次回执。每个手机绑定只运行一个消费者。已有外挂部署请先看文末迁移说明，不能新建空账本替代旧账本。
+2. 在现有数据目录建立私有目录。示例为全新配对，使用默认 UID/GID 10000。请按实际容器用户调整。
 
    ```bash
-   install -d -m 0700 -o 10000 -g 10000 ./wechat-native-private/{device,state}
+   install -d -m 0700 -o 10000 -g 10000 ./data/wechat-native-private
+   install -d -m 0700 -o 10000 -g 10000 ./data/wechat-native-private/device ./data/wechat-native-private/state
    ```
 
-   通过可信渠道将配对服务签发的 `binding.json`、`ca.pem`、`client.pem`、`client.key` 放入 `device/`，使用普通单链接文件，属主同上，权限 `0600`。绑定对象只含 `ledger_id`、`installation_id`、`account_id` 和正整数 `binding_epoch`。严禁提交这些文件、事件账本、消息或缓存。设备目录在容器中只读，账本目录可写。
-3. 在主档案已有的 `data/config.yaml` 中按键合并以下配置。保留已有渠道、模型及插件，并确认 `plugins.disabled` 中没有本扩展。多档案托管是 Gateway 全局选项，启用前先核对同一实例的其他档案。
+   将手机端配对签发的 `binding.json`、`ca.pem`、`client.pem`、`client.key` 安全放入 `device/`，属主同上，文件权限 `0600`。使用普通单链接文件。`binding.json` 含 `ledger_id`、`installation_id`、`account_id` 和正整数 `binding_epoch`。严禁提交证书、私钥、账本、消息和缓存。基础 Compose 下设备文件处于容器可写的数据挂载中。如需设备目录只读，可使用文末单独挂载方式。
+3. 将下列字段合并进 `./data/config.yaml`，保留原有列表和其他配置。确认 `plugins.disabled` 未禁用本插件。多档案托管是全局开关，启用前核对其他档案。
 
    ```yaml
    plugins:
@@ -52,22 +47,18 @@ python3 -B "$ext/tests/check_release.py" "$release"
      multiplex_profiles: true
    ```
 
-4. 在根部署目录的私有 `.env` 中配置下列变量。请把示例地址换成容器可达且与证书匹配的手机 HTTPS 地址。不要将密钥或口令放入 URL。扩展、用户插件和平台开关均开启，且本地配对文件校验通过后，才注册业务能力。
+4. 在 Hermes 的 `./data/.env` 合并以下变量。替换成容器可达且匹配证书的 HTTPS 地址，URL 中不要包含秘密或账号。未启用插件、平台开关或未完成设备配对时不会注册收发工具。
 
    ```dotenv
    WN_ENABLED=1
    WN_ENDPOINT=https://phone.example.invalid:8443
    WN_LIVE_SCOPE=owner_dm
+   WN_DELIVERY_SCOPE=owner_only
    ```
 
-5. 核对配置并在维护窗口启动。覆盖文件固定使用准备版本时记录的同一镜像摘要。已有容器会重建，其他渠道在重建期间也会短暂断开。
+5. 执行 `docker compose restart hermes` 并刷新 Webapp。重启期间其他渠道会短暂断开。
 
-   ```bash
-   bash "$ext/scripts/compose.sh" "$release" config --quiet
-   bash "$ext/scripts/compose.sh" "$release" up -d --pull never
-   ```
-
-在「连接 → 消息平台 → WeChat Native → 管理」中核对设备状态，按准确的微信 ID 将自己绑定为管理员。管理员固定使用 `default`，不能将旧的非默认管理员自动改绑。先以管理员私聊测试。需要好友使用时，在管理页授权并将 `WN_LIVE_SCOPE` 设为 `authorized`，再通过同一覆盖文件重建。该设置允许已授权人的私聊和共同群中的真实提及。
+在「连接 → 消息平台 → WeChat Native → 管理」中核对设备状态，按准确的微信 ID 将自己绑定为管理员。管理员固定使用 `default`，不能将旧的非默认管理员自动改绑。先以管理员私聊测试。需要好友使用时，在管理页授权并将 `WN_LIVE_SCOPE` 设为 `authorized`，再重启服务。该设置允许已授权人的私聊和共同群中的真实提及。
 
 ## 主动发送和例行任务
 
@@ -77,12 +68,23 @@ python3 -B "$ext/tests/check_release.py" "$release"
 - 默认 `WN_DELIVERY_SCOPE=owner_only`。其他收件人还要求部署者明确选择 `confirmed`，以及手机端针对当前管理员单独启用外部投递。两者缺一不可。此开关与入站好友授权无关。不要把配对密钥放进环境变量。
 - 给其他好友或群发送时，先消除重名，再核对名称、确切 ID、正文和附件。在原对话的另一条文字消息中回复“确认发送 确认码”或“取消发送 确认码”。选择候选本身不会发送，确认单十分钟过期。
 - 在主智能体「例行任务 → 结果发送至」勾选 WeChat Native 默认发给管理员，外部收件人须明确选择、确认锁定并保存。管理员微信私聊创建的提醒默认回推该私聊。到点只使用签名绑定的目标，每次执行使用独立的幂等标识，不再按昵称猜测收件人。未授权的全渠道广播和无来源回退不会隐式选择微信。
-- 扩展在单独目录生成调度程序的只读覆盖文件，适配任务创建、变更、WebUI 身份和回执。v1.0.8 还覆盖暂停草稿保存路径。请勿把这些文件单独复制到原镜像。换手机、管理员或密钥时重新确认受影响的任务。停用前暂停或改投微信专属任务，未知结果只补查。
+- 镜像在构建时校验并集成调度程序，适配任务创建、变更、WebUI 身份和回执。v1.0.8 还覆盖暂停草稿保存路径。请勿把这些文件单独复制到原镜像。换手机、管理员或密钥时重新确认受影响的任务。停用前暂停或改投微信专属任务，未知结果只补查。
 
-## 升级、停用和恢复
+## 升级、停用和迁移
 
-每次换镜像都使用新版本名执行完整检查和准备，保留旧版本。检查配对证书、账号绑定、权限以及已审批的 MCP。目录迁移或凭据变更可能要求重新批准 MCP。新旧实例不要并行使用同一个手机绑定。
+- 以后按文首两条升级命令拉取并重建。不能让两个实例并行消费同一手机。迁移时一起备份设备文件和事件账本，保持属主与权限，复核 MCP 授权。回滚前暂停或改投仅使用微信的任务，按[基础镜像回滚说明](../../README.md)操作。不要回放旧账本。
+- 在 `./data/.env` 设置 `WN_ENABLED=0` 后重启可停止注册。保留配对和账本资料。彻底停用时只移除本插件及平台配置，按需恢复原先的多档案设置。
+- 已用旧版 `scripts/compose.sh` 的用户先备份并停止旧实例。切回基础 Compose，解除旧版固定摘要和插件、Webapp、四个调度文件的挂载。同名用户插件会覆盖内置版本，需先备份并移出插件扫描目录。保留所有设备资料、投递密钥和账本。可以将原目录按原权限迁移至 `./data/wechat-native-private/`，或在原 Compose 的 hermes 服务中保留下列两个挂载与路径配置。将旧部署根目录 `.env` 的微信开关、端点和权限设置合并到 `./data/.env`。保留其他环境变量和已有数据挂载。
 
-- 修改开关后需要重建容器。`WN_ENABLED=0` 停止注册，但使用覆盖文件时仍挂载扩展资产并要求配置路径。
-- 完全停用时从主档案插件和平台配置中仅移除本扩展，恢复此前的多档案设置，使用原先锁定的基础镜像执行 `docker compose -f compose.yaml up -d --pull never`。保留数据与配对账本。
-- 回滚到上一套扩展时，使用对应版本的脚本和版本名运行 `compose.sh`。不要将旧运行文件挂到新镜像，也不要通过恢复过期账本重新投递历史消息。
+```yaml
+services:
+  hermes:
+    environment:
+      WN_DEVICE: /opt/wn-device
+      WN_STATE: /opt/wn-state
+    volumes:
+      - ./wechat-native-private/device:/opt/wn-device:ro
+      - ./wechat-native-private/state:/opt/wn-state
+```
+
+旧版独立构建脚本保留给兼容性测试和旧版部署。对已经拉取的精确镜像，可在源码仓库根目录执行 `bash extensions/wechat-native/scripts/check.sh 镜像名@sha256:摘要`。测试使用临时证书、模拟手机和本地模拟模型。内置镜像直接验证随镜像发布的组件，不挂载仓库代码替代它们。

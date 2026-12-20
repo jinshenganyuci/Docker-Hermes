@@ -40,7 +40,36 @@ RUN set -eux; cd scripts/whatsapp-bridge; \
     sha256sum package.json | cut -c1-16 > node_modules/.hermes-pkg-hash; \
     chmod -R a+rX,go-w node_modules; npm cache clean --force
 
+# Resolve only the original locked workspace online. Apply the source-checked
+# WeChat changes and build the Webapp without network or user/phone data.
+FROM full AS wechat
+RUN node apps/desktop/scripts/build-webapp.mjs --deps-only
+RUN --network=none --mount=type=bind,source=extensions/wechat-native,target=/extension,ro \
+    set -eu; echo WECHAT_NATIVE_BUILD_BEGIN; \
+    python3 -B /extension/runtime/cron_patch.py /opt/hermes /output/runtime; \
+    python3 -B /extension/ui/apply.py apps/desktop; \
+    rm -rf apps/desktop/dist-webapp; \
+    node apps/desktop/scripts/build-webapp.mjs --no-install; \
+    test -s apps/desktop/dist-webapp/index.html; \
+    cp -R /extension/plugin/wechat_native /output/plugin; \
+    grep -qx 'kind: platform' /output/plugin/plugin.yaml; \
+    sed -i 's/^kind: platform$/kind: standalone/' /output/plugin/plugin.yaml; \
+    chmod -R a+rX,go-w /output apps/desktop/dist-webapp; \
+    echo WECHAT_NATIVE_BUILD_PASSED
+
 FROM full AS release
+# Keep pristine cron inputs for offline reproducibility and legacy overlay tools.
+# A standalone bundle registers the platform only after explicit opt-in + pairing.
+RUN --network=none set -eu; test ! -e plugins/wechat_native; \
+    mkdir /opt/wn-upstream; cp --parents cron/jobs.py cron/job_definition.py cron/scheduler_delivery.py \
+        hermes_cli/web_server_cron.py /opt/wn-upstream/; \
+    chmod -R a+rX,go-w /opt/wn-upstream; \
+    rm -rf apps/desktop/dist-webapp; echo 1 > .wechat-native-builtin
+COPY --from=wechat /output/plugin/ /opt/hermes/plugins/wechat_native/
+COPY --from=wechat /output/runtime/ /opt/hermes/
+COPY --from=wechat /opt/hermes/apps/desktop/dist-webapp/ /opt/hermes/apps/desktop/dist-webapp/
+ENV WN_OWNER_HOME=/opt/data WN_DEVICE=/opt/data/wechat-native-private/device \
+    WN_STATE=/opt/data/wechat-native-private/state WN_CRON_HOME=owner
 WORKDIR /opt/hermes
 RUN --network=none --mount=type=bind,source=image,target=/checks,ro --mount=type=tmpfs,target=/tmp bash /checks/install.sh
 ARG SOURCE
@@ -52,4 +81,5 @@ LABEL org.opencontainers.image.source="$SOURCE" \
       org.opencontainers.image.version="$UPSTREAM_VERSION-full-r3" \
       org.opencontainers.image.base.digest="$UPSTREAM_DIGEST" \
       org.opencontainers.image.title="Docker Hermes" \
+      local.hermes.wechat-native="builtin-v1" \
       local.hermes.tiers="all-v3"

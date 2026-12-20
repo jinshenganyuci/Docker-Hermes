@@ -13,15 +13,31 @@ EXPECTED = {
 COMPONENT = "WechatNative.tsx"
 ROUTINE_FILES = ("WechatRoutine.tsx", "wechat-routes.ts")
 IMPORT = "import WechatNative from './WechatNative'"
+INDEX_IMPORT = "import WechatNative, { needsWechatNativeSetup, WechatNativeSetup } from './WechatNative'"
 NATIVE_GUARD = "platform.id !== 'wechat_native' && "
 MARKER = "<PlatformHint platform={platform} />"
 PANEL = "{platform.id === 'wechat_native' && <WechatNative />}"
+CLASSIC_SETUP = ('          {needsWechatNativeSetup(platforms, scopeProfile) && '
+                 '<WechatNativeSetup className="mx-3 my-2" />}\n')
 
 # PlatformAvatar uses the brand color on platform cards. PlatformSourceGlyph
 # inherits the sidebar's grey, so opt in to color only for the native adapter.
 WEIXIN = "  weixin: { Icon: SiWechat, color: '#07C160', kind: 'brand' },"
 GLYPH = '<Icon aria-hidden="true" className="portal-session-source-svg" title="" />'
 VIEWS = {
+    "app/messaging/portal-view.tsx": (
+        "73ff21b502bece16ff396cc757d3d057ed2dc6b1c4841963936106952600e929",
+        (
+            ("import { CatalogSheet, MessagingPortalSkeleton, PlatformSheet } from './sheets'",
+             "import { CatalogSheet, MessagingPortalSkeleton, PlatformSheet } from './sheets'\n"
+             "import { needsWechatNativeSetup, WechatNativeSetup } from './WechatNative'"),
+            ("  const scopeKey = profileScopeKey(scopeProfile)",
+             "  const scopeKey = profileScopeKey(scopeProfile)\n"
+             "  const wechatSetup = needsWechatNativeSetup(platforms, scopeProfile) ? <WechatNativeSetup /> : null"),
+            ("            restartNotice={restartNotice}\n          />",
+             "            restartNotice={restartNotice || wechatSetup ? <>{restartNotice}{wechatSetup}</> : null}\n          />"),
+        ),
+    ),
     "app/messaging/platform-icon.tsx": (
         "d59122f267465051019e37a697d993d08647b59b5a5ce9b5ff91a9a6b0fbb3ab",
         (
@@ -171,7 +187,10 @@ def update_view(name: str, original: bytes) -> bytes:
 
 def patch(name: str, original: bytes) -> bytes:
     text = original.decode("utf-8")
-    clean = text.replace(IMPORT + "\n", "", 1)
+    imported = INDEX_IMPORT if name == "index.tsx" else IMPORT
+    clean = text.replace(imported + "\n", "", 1)
+    if name == "index.tsx":
+        clean = clean.replace(CLASSIC_SETUP, "", 1)
     lines = clean.splitlines(keepends=True)
     clean = "".join(line for line in lines if line.strip() != PANEL)
     clean = clean.replace(NATIVE_GUARD, "")
@@ -180,7 +199,7 @@ def patch(name: str, original: bytes) -> bytes:
     if clean.count(MARKER) != 1 or clean.count("import './messaging.css'") != 1:
         raise SystemExit(f"Missing or ambiguous mount point in {name}")
     indent = clean[:clean.index(MARKER)].split("\n")[-1]
-    modified = clean.replace("import './messaging.css'", "import './messaging.css'\n" + IMPORT)
+    modified = clean.replace("import './messaging.css'", "import './messaging.css'\n" + imported)
     if name == "sheets.tsx":
         # Leave the fixed sheet heading small. Even 500 grants must scroll.
         modified = modified.replace('            {!viaRelay ? (\n              <SheetSetupSections',
@@ -188,6 +207,10 @@ def patch(name: str, original: bytes) -> bytes:
                                      '!viaRelay ? (\n              <SheetSetupSections')
         modified = modified.replace('{!viaRelay && !telegramReady ?', '{' + NATIVE_GUARD + '!viaRelay && !telegramReady ?')
     else:
+        anchor = '          <div className="min-h-0 flex-1">\n            <MasterDetail>'
+        if modified.count(anchor) != 1:
+            raise SystemExit("Missing or ambiguous classic messaging list")
+        modified = modified.replace(anchor, CLASSIC_SETUP + anchor, 1)
         modified = modified.replace(MARKER, MARKER + "\n" + indent + PANEL)
         modified = modified.replace('{!platform.relay_exclusive && (\n        <DirectSetupSections',
                                    '{' + NATIVE_GUARD + '!platform.relay_exclusive && (\n        <DirectSetupSections')
