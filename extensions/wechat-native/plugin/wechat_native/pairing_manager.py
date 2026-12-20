@@ -12,6 +12,7 @@ import tempfile
 from . import pairing_client as client
 from . import pairing_config as config
 from .phone import _valid_binding
+from .private_file import prepare_private_file
 
 
 _FOLDER = re.compile(r"pair-[0-9a-f]{32}")
@@ -70,6 +71,9 @@ def _open(path, *, lock=False):
     flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_CREAT | os.O_RDWR if lock else os.O_RDONLY)
     fd = os.open(path, flags, 0o600)
     try:
+        if lock:
+            prepare_private_file(fd)
+            return fd
         info = os.fstat(fd)
         _require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and
                  info.st_uid == os.geteuid() and info.st_nlink == 1)
@@ -108,6 +112,7 @@ def _write(path, value):
     fd, name = tempfile.mkstemp(prefix=".save-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            prepare_private_file(stream.fileno())
             json.dump(value, stream, ensure_ascii=True, sort_keys=True, allow_nan=False)
             stream.write("\n")
             stream.flush()

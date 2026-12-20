@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .phone import _valid_binding
+from .private_file import prepare_private_file
 
 _TOKEN = re.compile(r"WN1\.([1-9][0-9]{0,4})\.([a-zA-Z0-9_-]{43})\.([a-zA-Z0-9_-]{43})")
 _ADDRESS = re.compile(r"([0-9.]{7,15})(?::([1-9][0-9]{0,4}))?")
@@ -286,6 +287,7 @@ def _write(fd: int, name: str, data: bytes, created: list[str]):
     with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                             0o600, dir_fd=fd), "wb") as stream:
         created.append(name)
+        prepare_private_file(stream.fileno())
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
@@ -321,6 +323,13 @@ def enroll(address: str, token: str, device: Path) -> tuple[str, dict, int]:
            .sign(key, hashes.SHA256()).public_bytes(ser.Encoding.PEM).decode("ascii"))
     with _directory(device) as fd:
         _require(not os.listdir(fd), "unsafe_storage")
+        # A successful enrollment consumes the one-use token. Check this
+        # mount's actual file modes before asking the phone to issue a lease.
+        probe = []
+        try:
+            _write(fd, ".check-mode", b"", probe)
+        finally:
+            _cleanup(fd, probe)
         result, leaf = _post(host, port, "/pair/v1/enroll",
                              {"token": clean_token, "csr_pem": csr, "label": "Hermes"},
                              _ssl_client(enrollment=True), pin=pin)

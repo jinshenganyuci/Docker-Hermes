@@ -13,6 +13,7 @@ import time
 from urllib.parse import urlsplit
 
 from .phone import PhoneError
+from .private_file import prepare_private_file
 from .transport_media import _PROBE, _mime, _name, _size
 
 _MAX_PARTS = 10
@@ -103,6 +104,7 @@ def _check_snapshot(path, kind):
 def _copy(source, target, info):
     digest = hashlib.sha256()
     with os.fdopen(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as dest:
+        prepare_private_file(dest.fileno())
         while block := source.read(1 << 18):
             if dest.tell() + len(block) > info.st_size:
                 raise Unsendable

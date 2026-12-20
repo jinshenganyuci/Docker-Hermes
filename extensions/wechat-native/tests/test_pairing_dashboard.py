@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from fastapi import FastAPI
 import httpx
 
+from nas_modes import nas_file_modes
 from test_access import BINDING, Phone, Profiles
 from wechat_native.dashboard import plugin_api
 from _wn_dashboard import pairing_manager
@@ -155,6 +156,60 @@ class PairingAPI(unittest.IsolatedAsyncioTestCase):
         for path in self.home.rglob("*"):
             if path.is_file() and path.stat().st_size < (512 * 1024):
                 self.assertNotIn(CODE.encode(), path.read_bytes(), str(path.relative_to(self.home)))
+
+    async def test_nas_private_lock_state_and_gateway_marker_survive_switch(self):
+        # The isolated suite can run as PID 1. Model a supervised Gateway.
+        with nas_file_modes(), patch.object(pairing_manager, "_process_start", return_value="12345"):
+            await self._connect()
+            rec = pairing_manager.current()
+            pairing_manager.online(rec)
+            for path in (self.root / "manager.lock", self.root / "managed.json", pairing_manager._marker(rec)):
+                self.assertEqual(path.stat().st_mode & 0o7777, 0o600)
+            self.assertFalse((await self._get()).json()["restart_required"])
+            for enabled in (False, True):
+                self._summary(await self._post("switch", {"enabled": enabled}), paired=True, enabled=enabled)
+                self.assertEqual(pairing_manager.current()["enabled"], enabled)
+
+    async def test_previous_failed_attempt_left_empty_owner_executable_lock(self):
+        self.root.mkdir(mode=0o700)
+        lock = self.root / "manager.lock"
+        lock.touch()
+        lock.chmod(0o700)
+        inode = lock.stat().st_ino
+        await self._connect()
+        self.assertEqual(lock.stat().st_ino, inode)
+        self.assertEqual(lock.stat().st_mode & 0o7777, 0o600)
+
+    async def test_unsafe_locks_are_never_repaired_or_used(self):
+        self.root.mkdir(mode=0o700)
+        lock = self.root / "manager.lock"
+        target = self.home / "other"
+        target.touch()
+        target.chmod(0o700)
+        for case in (0o640, 0o777, 0o4700, "nonempty", "symlink", "hardlink"):
+            with self.subTest(case=case):
+                if case == "symlink":
+                    lock.symlink_to(target)
+                elif case == "hardlink":
+                    os.link(target, lock)
+                else:
+                    lock.write_bytes(b"occupied" if case == "nonempty" else b"")
+                    lock.chmod(0o700 if case == "nonempty" else case)
+                before = lock.lstat().st_mode
+                response = await self._post("connect", {"address": ADDRESS, "token": CODE})
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.json()["detail"], "unsafe_storage")
+                self.assertEqual(lock.lstat().st_mode, before)
+                self.assertEqual(target.stat().st_mode & 0o7777, 0o700)
+                lock.unlink()
+        self.enroll.assert_not_called()
+
+    async def test_status_does_not_repair_changed_credentials(self):
+        await self._connect()
+        key = self.device / "client.key"
+        key.chmod(0o700)
+        self.assertEqual((await self._get()).json()["detail"], "unsafe_storage")
+        self.assertEqual(key.stat().st_mode & 0o7777, 0o700)
 
     async def test_only_an_unambiguous_default_profile_can_pair(self):
         for profile in ("friend", "default&profile=friend", "default&profile=default"):

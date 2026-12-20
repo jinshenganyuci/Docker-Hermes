@@ -231,13 +231,46 @@ describe('WeChat Native App pairing', () => {
     expect(screen.getByRole('switch', { name: '启用消息平台' }).getAttribute('aria-checked')).toBe('false')
   })
 
+  it('reports a storage failure on initial load without exposing the response body', async () => {
+    api.mockRejectedValueOnce(Object.assign(new Error(exampleToken), {
+      body: JSON.stringify({ detail: 'unsafe_storage', message: exampleToken })
+    }))
+    render(<WechatNative setup />)
+    expect((await screen.findByRole('alert')).textContent).toBe('无法安全保存或读取配对凭据。请检查 Hermes 数据目录的属主和权限。')
+    expect(screen.queryByText(/请确认 Hermes 已安装/)).toBeNull()
+    expect(api.mock.calls.map(([, req]) => req.method)).toEqual(['GET'])
+  })
+
+  it.each([
+    ['unsafe_storage', '无法安全保存或读取配对凭据。请检查 Hermes 数据目录的属主和权限。'],
+    ['busy', '已有配对操作正在处理。请稍等片刻，再刷新配对状态。'],
+    ['dependency_missing', '当前 Hermes 镜像缺少配对组件。请升级 Docker-Hermes。'],
+    ['invalid_response', '无法验证手机返回的配对信息。请先刷新并核对两端的绑定状态。'],
+    ['pairing_unavailable', 'Hermes 暂时无法完成配对。请先刷新配对状态。若仍异常，请检查 Hermes 服务。'],
+    ['invalid_request', 'Hermes 无法处理这次配对请求。请刷新页面并核对 WebUI 和服务的版本。']
+  ])('shows only the local message for %s and refreshes without repeating the POST', async (detail, message) => {
+    const privateDetail = 'fixture-private-server-value'
+    api.mockResolvedValueOnce(needsPairing).mockRejectedValueOnce(Object.assign(new Error(exampleToken), {
+      body: JSON.stringify({ detail, message: privateDetail, token: exampleToken })
+    }))
+    const { container } = render(<WechatNative />)
+    const token = await enterForm()
+    fireEvent.submit(token.form!)
+    expect((await screen.findByRole('alert')).textContent).toBe(message)
+    expect(container.textContent).not.toContain(privateDetail)
+    expect(container.textContent).not.toContain(exampleToken)
+    await waitFor(() => expect(api.mock.calls.map(([, req]) => req.method)).toEqual(['GET', 'POST', 'GET']))
+    expect(token.value).toBe('')
+  })
+
   it('does not display a secret echoed in an error or resubmit after a lost response', async () => {
     api.mockResolvedValueOnce(needsPairing).mockRejectedValueOnce(Object.assign(new Error(exampleToken), { body: JSON.stringify({ detail: exampleToken }) }))
-    render(<WechatNative />)
+    const { container } = render(<WechatNative />)
     const token = await enterForm()
     fireEvent.submit(token.form!)
     await screen.findByRole('alert')
     expect(screen.getByRole('alert').textContent).toBe('暂时无法确认结果。请核对手机状态和局域网连接。')
+    expect(container.textContent).not.toContain(exampleToken)
     await waitFor(() => expect(api.mock.calls).toHaveLength(3))
     expect(api.mock.calls.filter(([, req]) => req.method === 'POST')).toHaveLength(1)
     expect(token.value).toBe('')

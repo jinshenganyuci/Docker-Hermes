@@ -15,6 +15,7 @@ import time
 import unicodedata
 
 from .phone import Phone, PhoneError, _action_id, _require
+from .private_file import prepare_private_file
 
 _CHUNK = 1 << 20
 _READ = 128 << 10
@@ -237,6 +238,7 @@ def _save(phone, obj, directory):
         fd = os.open(partial, flags, 0o600, dir_fd=dfd)
         try:
             with os.fdopen(fd, "w+b") as dest:
+                prepare_private_file(dest.fileno())
                 _download(phone, obj, dest)
                 dest.flush()
                 os.fsync(dest.fileno())
