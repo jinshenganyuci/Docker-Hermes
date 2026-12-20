@@ -134,7 +134,7 @@ curl -sS -o /dev/null -w '\n匿名会话 HTTP %{http_code}\n' http://127.0.0.1:9
 
 ## 构建和检查
 
-默认基底固定在已测的 v1.0.4 Desktop。Actions 会自动解析最新稳定发行版，要求同名 desktop 清单包含两个 Linux 架构。一次工作流中的各项检查使用相同的上游摘要。手工构建可以用 `--build-arg DESKTOP=...` 提供完整的版本与摘要。
+默认基底固定在与当前速度补丁校验值匹配的 v1.0.8 Desktop。Actions 会自动解析最新稳定发行版，要求同名 desktop 清单包含两个 Linux 架构。一次工作流中的各项检查使用相同的上游摘要。手工构建可以用 `--build-arg DESKTOP=...` 提供完整的版本与摘要。
 
 ```bash
 docker build --progress=plain -t hermes-full:local .
