@@ -1,0 +1,48 @@
+name: Patch review
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'image/tiers.patch'
+      - 'image/before.sha256'
+      - 'image/after.sha256'
+
+permissions:
+  contents: read
+
+jobs:
+  patch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      # The PR supplies data only. All executed scripts come from its trusted base.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Check the trusted test harness and Compose configuration
+        run: |
+          python3 -B -m unittest discover -s tests
+          docker compose config --quiet
+      - name: Resolve the official stable desktop digest
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B ci/resolve.py
+      - name: Read only the three patch files at the exact PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B ci/patch_pr.py
+      - name: Check patch scope, reproduce its hashes and run the offline tests
+        env:
+          DESKTOP: ${{ steps.upstream.outputs.desktop }}
+        run: |
+          python3 -I -B ci/candidate.py --desktop "$DESKTOP" --source "$RUNNER_TEMP/patch-source" \
+            --patch "$RUNNER_TEMP/pr-patch/tiers.patch" --output "$RUNNER_TEMP/verified-patch"
+          for file in tiers.patch before.sha256 after.sha256; do
+            cmp -s "$RUNNER_TEMP/pr-patch/$file" "$RUNNER_TEMP/verified-patch/$file"
+            cp "$RUNNER_TEMP/verified-patch/$file" "image/$file"
+          done
+          bash ci/preflight.sh

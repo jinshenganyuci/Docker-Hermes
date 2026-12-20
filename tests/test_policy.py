@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from ci import candidate, propose, resolve
+from ci import candidate, propose, resolve, bundle
 
 class PolicyTests(unittest.TestCase):
     def test_versions(self):
@@ -84,8 +84,9 @@ class PolicyTests(unittest.TestCase):
                     Path(d).mkdir()
                     for f in ("tiers.patch","after.sha256","before.sha256"):
                         Path(d,f).write_text(d)
+                os.environ.update(EXPECTED=bundle.fingerprint(Path("candidate")),GITHUB_OUTPUT=str(Path(tmp)/"out"))
                 with patch.object(propose,"api",side_effect=[{"object":{"sha":"abc"}},[],{"tree":{"sha":"tree"}},
-                      {"sha":"newtree"},{"sha":"newcommit"},[],{},{"number":42}]) as api:
+                      {"sha":"a"*40},{"sha":"c"*40},[],{},{"number":42}]) as api:
                     propose.main()
                 writes = [(c.args[0],c.args[1]) for c in api.call_args_list if len(c.args)==2]
                 self.assertEqual([t for t,_ in writes],["git/trees","git/commits","git/refs","pulls"])

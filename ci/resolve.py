@@ -70,6 +70,9 @@ def main():
     raw = call("docker", "buildx", "imagetools", "inspect", "--raw", desktop)
     digest = "sha256:" + hashlib.sha256(raw).hexdigest()
     targets(json.loads(raw))
+    expected = os.environ.get("EXPECTED_SHA", ""), os.environ.get("EXPECTED_DESKTOP", "")
+    if any(expected) and expected != (os.environ["GITHUB_SHA"], desktop+"@"+digest):
+        raise SystemExit("Dispatch target or upstream changed. Start a fresh run.")
     repo = os.environ["GITHUB_REPOSITORY"].lower()
     if not re.fullmatch(r"[a-z0-9-]+/[a-z0-9_.-]+", repo):
         raise ValueError("Unexpected repository")

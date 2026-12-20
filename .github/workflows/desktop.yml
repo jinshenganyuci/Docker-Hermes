@@ -14,13 +14,19 @@ on:
         required: true
         default: release
         options: [release, check, repair-drill]
+      expected_sha:
+        description: "Pinned main commit for a post-merge build (leave both pins empty manually)"
+        type: string
+      expected_desktop:
+        description: "Pinned official desktop for the same build"
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
   group: desktop-${{ inputs.mode || 'release' }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  cancel-in-progress: false
 
 jobs:
   resolve:
@@ -49,6 +55,8 @@ jobs:
           for f in scripts/*.sh ci/*.sh image/*.sh smoke.sh; do bash -n "$f"; done
       - id: up
         env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EXPECTED_DESKTOP: ${{ inputs.expected_desktop }}
           GH_TOKEN: ${{ github.token }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
@@ -74,13 +82,15 @@ jobs:
         run: sed -i '1s/^[a-f0-9]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' image/before.sha256
       - id: probe
         env:
+          PIN: ${{ inputs.expected_sha }}
           MODE: ${{ inputs.mode || 'release' }}
         run: |
           if bash ci/preflight.sh; then
-            test "$MODE" != repair-drill
+            test "$MODE" != repair-drill || exit 1
+            echo "repairable=false" >> "$GITHUB_OUTPUT"
           else
             grep -qx 'repairable=true' "$GITHUB_OUTPUT" || exit 1
-            test "$MODE" != check || exit 1
+            test "$MODE" != check && test -z "$PIN" || exit 1
             echo "Patch incompatible. Publication blocked." >> "$GITHUB_STEP_SUMMARY"
           fi
       - if: steps.probe.outputs.repairable == 'true'
@@ -91,62 +101,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  build:
-    needs: [resolve, probe]
-    if: needs.probe.outputs.repair != 'true' && inputs.mode != 'repair-drill'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: amd64, runner: ubuntu-24.04 }
-          - { arch: arm64, runner: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 95
-    env:
-      ARCH: ${{ matrix.arch }}
-      DESKTOP: ${{ needs.resolve.outputs.desktop }}
-      DIGEST: ${{ needs.resolve.outputs.digest }}
-      VERSION: ${{ needs.resolve.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Free unused SDK space on this hosted runner
-        run: |
-          sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
-          df -h /
-      - name: Build and verify native image offline
-        run: bash ci/build.sh
-      - if: failure() && inputs.mode != 'check'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: failure-${{ matrix.arch }}
-          path: ${{ runner.temp }}/tiers-check.log
-          if-no-files-found: ignore
-          retention-days: 1
-      - name: Freeze the tested image
-        if: inputs.mode != 'check'
-        run: |
-          cd "$RUNNER_TEMP"
-          docker save "hermes-ci:$ARCH" | gzip -1 > image.tar.gz
-          sha256sum image.tar.gz > SHA256SUMS
-      - if: inputs.mode != 'check'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: tested-${{ matrix.arch }}
-          path: |
-            ${{ runner.temp }}/image.tar.gz
-            ${{ runner.temp }}/SHA256SUMS
-          retention-days: 1
-          compression-level: 0
-          if-no-files-found: error
-
   suggest:
-    needs: [resolve, probe, build]
-    if: >-
-      !cancelled() && github.ref == 'refs/heads/main' && inputs.mode != 'check' &&
-      needs.probe.result == 'success' &&
-      (needs.probe.outputs.repair == 'true' || needs.build.result == 'failure')
+    needs: [resolve, probe]
+    if: needs.probe.outputs.repair == 'true' && inputs.mode != 'check' && !inputs.expected_sha
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -159,20 +116,15 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          pattern: failure-*
+          name: failure-probe
           path: diagnostics
       - id: detect
         name: Ignore infrastructure and unrelated dependency failures
         run: |
-          for f in diagnostics/tiers-check.log diagnostics/failure-{probe,amd64,arm64}/tiers-check.log; do
-            if [[ -f "$f" && ! -L "$f" ]]; then
-              tail -c 32768 "$f" > "$RUNNER_TEMP/failure.txt"
-              echo 'fix=true' >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done
-          echo "No speed diagnostics. Refusing to run a repair without evidence."
-          exit 1
+          f=diagnostics/tiers-check.log
+          [[ -f "$f" && ! -L "$f" && -s "$f" ]] || exit 1
+          tail -c 32768 "$f" > "$RUNNER_TEMP/failure.txt"
+          echo 'fix=true' >> "$GITHUB_OUTPUT"
       - name: Read four files from the exact upstream image without starting it
         if: steps.detect.outputs.fix == 'true'
         run: python3 -I -B ci/candidate.py --desktop "$DESKTOP" --source "$RUNNER_TEMP/original"
@@ -207,72 +159,93 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  retest:
-    needs: [resolve, suggest]
-    if: "!cancelled() && needs.suggest.result == 'success' && needs.suggest.outputs.proposed == 'true'"
+  compatibility:
+    needs: [resolve, probe]
+    if: needs.resolve.outputs.build == 'true' && needs.probe.result == 'success'
+    uses: ./.github/workflows/compatibility.yml
+
+  build:
+    needs: [resolve, probe, suggest]
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' && needs.probe.result == 'success' &&
+      ((needs.probe.outputs.repair == 'false' && needs.suggest.result == 'skipped' && inputs.mode != 'repair-drill') ||
+       (needs.probe.outputs.repair == 'true' && needs.suggest.result == 'success' && needs.suggest.outputs.proposed == 'true'))
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - { arch: amd64, runner: ubuntu-24.04 }
           - { arch: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 95
     env:
+      ARCH: ${{ matrix.arch }}
       DESKTOP: ${{ needs.resolve.outputs.desktop }}
+      DIGEST: ${{ needs.resolve.outputs.digest }}
+      VERSION: ${{ needs.resolve.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - name: Free unused SDK space on this hosted runner
+        run: |
+          sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          df -h /
+      - if: needs.probe.outputs.repair == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: proposed-diff
           path: untrusted
-      - name: Reconstruct locks independently and rerun without credentials or network
+      - name: Rebuild both hash locks independently, then test in isolation
+        if: needs.probe.outputs.repair == 'true'
         run: |
           python3 -I -B ci/candidate.py --desktop "$DESKTOP" --source "$RUNNER_TEMP/original" \
-            --patch untrusted/proposal.patch --output candidate
-          cp candidate/{before.sha256,after.sha256,tiers.patch} image/
+            --patch untrusted/proposal.patch --output reconstructed
+          cp reconstructed/{before.sha256,after.sha256,tiers.patch} image/
+          python3 -B -m unittest discover -s tests
+          docker compose config --quiet
           bash ci/preflight.sh
+      - name: Build and verify native image including built-in WeChat Native
+        run: bash ci/build.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: candidate-${{ matrix.arch }}
-          path: candidate/
+          path: |
+            image/tiers.patch
+            image/before.sha256
+            image/after.sha256
           if-no-files-found: error
           retention-days: 1
-
-  drill-result:
-    needs: [probe, suggest, retest]
-    if: "!cancelled() && inputs.mode == 'repair-drill'"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Require drift detection, a real candidate and two successful tests
-        env:
-          DRIFT: ${{ needs.probe.outputs.repair }}
-          CANDIDATE: ${{ needs.suggest.outputs.proposed }}
-          TESTED: ${{ needs.retest.result }}
+      - name: Freeze the tested image
+        if: needs.probe.outputs.repair == 'false' && (inputs.mode || 'release') == 'release'
         run: |
-          test "$DRIFT" = true
-          test "$CANDIDATE" = true
-          test "$TESTED" = success
-          echo 'Repair rehearsal passed. No PR or release.' >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          docker save "hermes-ci:$ARCH" | gzip -1 > image.tar.gz
+          sha256sum image.tar.gz > SHA256SUMS
+      - if: needs.probe.outputs.repair == 'false' && (inputs.mode || 'release') == 'release'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tested-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/image.tar.gz
+            ${{ runner.temp }}/SHA256SUMS
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
 
-  review:
-    needs: [resolve, retest]
+  verify:
+    needs: [resolve, probe, build, compatibility]
     if: >-
-      !cancelled() && github.ref == 'refs/heads/main' &&
-      needs.retest.result == 'success' && (inputs.mode || 'release') == 'release'
+      !cancelled() && needs.resolve.result == 'success' && needs.probe.result == 'success' &&
+      needs.build.result == 'success' && needs.compatibility.result == 'success'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-      pull-requests: write
+    timeout-minutes: 8
+    outputs:
+      digest: ${{ steps.match.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -282,21 +255,186 @@ jobs:
         with:
           name: candidate-arm64
           path: comparison
-      - name: Require matching candidates and open draft PR only
+      - id: match
+        env:
+          REPAIR: ${{ needs.probe.outputs.repair }}
+          MODE: ${{ inputs.mode || 'release' }}
+        run: python3 -I -B ci/bundle.py --emit
+
+  propose:
+    needs: [resolve, probe, verify]
+    if: >-
+      !cancelled() && needs.verify.result == 'success' && needs.verify.outputs.digest != '' &&
+      needs.probe.outputs.repair == 'true' && (inputs.mode || 'release') == 'release' && !inputs.expected_sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      number: ${{ steps.pr.outputs.number }}
+      head: ${{ steps.pr.outputs.head }}
+      branch: ${{ steps.pr.outputs.branch }}
+      tree: ${{ steps.pr.outputs.tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: candidate-amd64
+          path: candidate
+      - id: pr
         env:
           GH_TOKEN: ${{ github.token }}
           REPAIR_KEY: ${{ needs.resolve.outputs.key }}
           DESKTOP: ${{ needs.resolve.outputs.desktop }}
+          EXPECTED: ${{ needs.verify.outputs.digest }}
+        run: python3 -I -B ci/propose.py
+
+  pr-check:
+    needs: [resolve, propose]
+    if: "!cancelled() && needs.propose.result == 'success' && needs.propose.outputs.head != ''"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      run: ${{ steps.review.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BRANCH: ${{ needs.propose.outputs.branch }}
+          TARGET_SHA: ${{ needs.propose.outputs.head }}
+          DESKTOP: ${{ needs.resolve.outputs.desktop }}
+        run: python3 -I -B ci/dispatch.py review
+
+  audit:
+    needs: [resolve, probe, verify, propose, pr-check]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && needs.verify.result == 'success' &&
+      needs.verify.outputs.digest != '' && inputs.mode != 'check' &&
+      (((needs.probe.outputs.repair == 'false' || inputs.mode == 'repair-drill') &&
+        needs.propose.result == 'skipped' && needs.pr-check.result == 'skipped') ||
+       (needs.probe.outputs.repair == 'true' && needs.propose.result == 'success' &&
+        needs.pr-check.result == 'success' && needs.pr-check.outputs.run != ''))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      approved: ${{ steps.audit.outputs.approved }}
+    env:
+      DESKTOP: ${{ needs.resolve.outputs.desktop }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: candidate-amd64
+          path: candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: candidate-arm64
+          path: comparison
+      - name: Verify the exact candidate and extract upstream data without running it
+        env:
+          REPAIR: ${{ needs.probe.outputs.repair }}
+          MODE: ${{ inputs.mode || 'release' }}
+          EXPECTED: ${{ needs.verify.outputs.digest }}
         run: |
-          diff -r --no-dereference candidate comparison
-          python3 -I -B ci/propose.py
-          echo 'No release. Review the generated PR and merge manually.' >> "$GITHUB_STEP_SUMMARY"
+          python3 -I -B ci/bundle.py
+          python3 -I -B ci/candidate.py --desktop "$DESKTOP" --source "$RUNNER_TEMP/original" \
+            --patch candidate/tiers.patch --output audited
+          diff -r --no-dereference candidate audited
+      - id: audit
+        name: Require independent Sub2API approval of these exact bytes
+        timeout-minutes: 10
+        env:
+          SUB2API_BASE_URL: ${{ secrets.SUB2API_BASE_URL }}
+          SUB2API_API_KEY: ${{ secrets.SUB2API_API_KEY }}
+          SUB2API_MODEL: ${{ secrets.SUB2API_MODEL }}
+          SUB2API_REASONING_EFFORT: ${{ secrets.SUB2API_REASONING_EFFORT }}
+        run: python3 -I -B ci/audit.py
+      - name: Reject an empty or stale verdict
+        env:
+          APPROVED: ${{ steps.audit.outputs.approved }}
+          EXPECTED: ${{ needs.verify.outputs.digest }}
+        run: |
+          test -n "$APPROVED" && test "$APPROVED" = "$EXPECTED" || exit 1
+          echo "Independent review passed for $APPROVED" >> "$GITHUB_STEP_SUMMARY"
+
+  merge:
+    needs: [resolve, probe, build, compatibility, verify, propose, pr-check, audit]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && (inputs.mode || 'release') == 'release' &&
+      !inputs.expected_sha && needs.probe.outputs.repair == 'true' && !contains(needs.*.result, 'failure') &&
+      needs.build.result == 'success' && needs.compatibility.result == 'success' &&
+      needs.propose.result == 'success' && needs.pr-check.result == 'success' &&
+      needs.verify.result == 'success' && needs.audit.result == 'success' &&
+      needs.audit.outputs.approved != '' && needs.audit.outputs.approved == needs.verify.outputs.digest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+      checks: read
+      statuses: read
+    outputs:
+      merged: ${{ steps.merge.outputs.merged }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: candidate-amd64
+          path: candidate
+      - id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DESKTOP: ${{ needs.resolve.outputs.desktop }}
+          REPAIR_KEY: ${{ needs.resolve.outputs.key }}
+          APPROVED: ${{ needs.audit.outputs.approved }}
+          PR_NUMBER: ${{ needs.propose.outputs.number }}
+          PR_HEAD: ${{ needs.propose.outputs.head }}
+          PR_BRANCH: ${{ needs.propose.outputs.branch }}
+          PR_TREE: ${{ needs.propose.outputs.tree }}
+          CHECK_RUN: ${{ needs.pr-check.outputs.run }}
+        run: python3 -I -B ci/merge.py
+
+  rebuild:
+    needs: [resolve, merge]
+    if: "!cancelled() && needs.merge.result == 'success' && needs.merge.outputs.merged != ''"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Explicitly dispatch the merged commit because bot pushes do not start workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ needs.merge.outputs.merged }}
+          DESKTOP: ${{ needs.resolve.outputs.desktop }}
+        run: python3 -I -B ci/dispatch.py release
 
   stage:
-    needs: [resolve, probe, build]
+    needs: [resolve, probe, build, compatibility, verify, audit]
     if: >-
-      github.ref == 'refs/heads/main' && needs.build.result == 'success' &&
-      needs.probe.outputs.repair != 'true' && (inputs.mode || 'release') == 'release'
+      !cancelled() && github.ref == 'refs/heads/main' && (inputs.mode || 'release') == 'release' &&
+      needs.resolve.result == 'success' && needs.probe.result == 'success' && needs.probe.outputs.repair == 'false' &&
+      needs.build.result == 'success' && needs.compatibility.result == 'success' && needs.verify.result == 'success' &&
+      needs.audit.result == 'success' && needs.audit.outputs.approved != '' &&
+      needs.audit.outputs.approved == needs.verify.outputs.digest
     strategy:
       fail-fast: false
       matrix:
@@ -311,7 +449,7 @@ jobs:
     env:
       IMAGE: ${{ needs.resolve.outputs.image }}
       ARCH: ${{ matrix.arch }}
-      RUN_KEY: ${{ github.run_id }}
+      RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -331,14 +469,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
           ref="$IMAGE:ci-$RUN_KEY-$ARCH"
           docker push "$ref"
           docker pull --platform "linux/$ARCH" "$ref"
           test "$(docker inspect "$ref" -f '{{.Id}}')" = "$(docker inspect "hermes-ci:$ARCH" -f '{{.Id}}')"
 
   publish:
-    needs: [resolve, stage]
-    if: github.ref == 'refs/heads/main' && needs.stage.result == 'success' && (inputs.mode || 'release') == 'release'
+    needs: [resolve, stage, audit, verify, probe]
+    if: >-
+      !cancelled() && needs.probe.outputs.repair == 'false' && needs.audit.result == 'success' &&
+      needs.audit.outputs.approved != '' && needs.audit.outputs.approved == needs.verify.outputs.digest &&
+      github.ref == 'refs/heads/main' && needs.stage.result == 'success' && (inputs.mode || 'release') == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     permissions:
@@ -354,10 +496,10 @@ jobs:
           IMAGE: ${{ needs.resolve.outputs.image }}
           TAG: ${{ needs.resolve.outputs.tag }}
           DIGEST: ${{ needs.resolve.outputs.digest }}
-          RUN_KEY: ${{ github.run_id }}
+          RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           python3 ci/index.py > "$RUNNER_TEMP/published.txt"
           test "$(wc -l < "$RUNNER_TEMP/published.txt")" -eq 3
           cat "$RUNNER_TEMP/published.txt"

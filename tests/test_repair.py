@@ -67,7 +67,7 @@ class RepairTest(unittest.TestCase):
     def test_responses_json_and_tls(self, factory):
         conn = factory.return_value
         message = {"type": "message", "content": [{"type": "output_text", "text": json.dumps(SAMPLE)}]}
-        conn.getresponse.return_value = Response(json.dumps({"output": [message]}))
+        conn.getresponse.return_value = Response(json.dumps({"status": "completed", "output": [message]}))
         self.assertEqual(repair.request("fixture", *SETTINGS), SAMPLE)
         self.assertEqual(factory.call_args.args, ("bridge.invalid", 443))
         self.assertEqual(factory.call_args.kwargs["context"].verify_mode, ssl.CERT_REQUIRED)
@@ -92,18 +92,77 @@ class RepairTest(unittest.TestCase):
         factory.assert_called_once()
 
     @patch("ci.repair.http.client.HTTPSConnection")
+    def test_http_failures_never_retried(self, factory):
+        for status in (401, 429, 503):
+            with self.subTest(status=status):
+                factory.reset_mock()
+                conn = factory.return_value
+                conn.getresponse.return_value = Response("fixture failure", status=status)
+                with self.assertRaises(ValueError):
+                    repair.request("fixture", *SETTINGS)
+                factory.assert_called_once()
+                conn.request.assert_called_once()
+                conn.close.assert_called_once()
+
+    @patch("ci.repair.http.client.HTTPSConnection")
     def test_stream_must_complete(self, factory):
         conn = factory.return_value
         parts = ["event: response.output_text.delta\r\ndata: " + json.dumps(
             {"type": "response.output_text.delta", "delta": s}
         ) + "\r\n\r\n" for s in (json.dumps(SAMPLE)[:10], json.dumps(SAMPLE)[10:])]
-        for ending in ("", "data: [DONE]\n\n", 'data: {"type":"response.failed"}\n\n'):
+        for ending in ("", "data: [DONE]\n\n", 'data: {"type":"response.failed"}\n\n',
+                       'data: {"type":"response.completed","response":{}}\n\n'):
             conn.getresponse.return_value = Response("".join(parts) + ending, kind="text/event-stream")
             with self.assertRaises(ValueError):
                 repair.request("fixture", *SETTINGS)
         parts.append('data: {"type":"response.completed","response":{"status":"completed"}}\n\n')
         conn.getresponse.return_value = Response("".join(parts), kind="text/event-stream; charset=utf-8")
         self.assertEqual(repair.request("fixture", *SETTINGS), SAMPLE)
+
+    @patch("ci.repair.http.client.HTTPSConnection")
+    def test_reject_error_and_ambiguous_completed_json(self, factory):
+        conn = factory.return_value
+        content = [{"type": "output_text", "text": json.dumps(SAMPLE)}]
+        good = {"status": "completed", "output": [{"type": "message", "content": content}]}
+        for bad in (
+            dict(good, status="incomplete"), dict(good, incomplete_details={}), dict(good, error={}),
+            {"output_text": json.dumps(SAMPLE)},
+            dict(good, output=good["output"] + [{"type": "function_call"}]),
+            dict(good, output=good["output"] + good["output"]),
+            dict(good, output=[{"type": "message", "content": content + [{"type": "refusal"}]}]),
+            dict(good, output_text="ambiguous"),
+        ):
+            conn.getresponse.return_value = Response(json.dumps(bad))
+            with self.assertRaises(ValueError):
+                repair.request("fixture", *SETTINGS)
+        for bad in ('{"status":"failed",' + json.dumps(good)[1:],
+                    json.dumps(dict(good, output_text=json.dumps(SAMPLE)), allow_nan=False)[:-1] + ',"x":NaN}',
+                    json.dumps({"status": "completed", "output_text": '{"edits":[],"edits":[]}'}),
+                    json.dumps({"status": "completed", "output_text": 'prefix {"edits":[]}'})):
+            conn.getresponse.return_value = Response(bad)
+            with self.assertRaises(ValueError):
+                repair.request("fixture", *SETTINGS)
+        conn.getresponse.return_value = Response(json.dumps(good), kind="text/plain")
+        with self.assertRaises(ValueError):
+            repair.request("fixture", *SETTINGS)
+
+    def test_stream_rejects_refusal_inconsistent_text_and_error_after_completion(self):
+        def event(kind, **kw):
+            return "data: " + json.dumps({"type": kind, **kw}) + "\n\n"
+        text = json.dumps(SAMPLE)
+        delta = event("response.output_text.delta", delta=text)
+        terminal = event("response.completed", response={"status": "completed"})
+        for invalid in (
+            delta + event("response.refusal.delta", delta="no") + terminal,
+            delta + event("response.output_text.done", text="ambiguous") + terminal,
+            delta + event("response.completed", response={"status": "completed", "output_text": "ambiguous"}),
+            delta + terminal + event("error"),
+            delta + terminal.rstrip("\n"),
+        ):
+            with self.assertRaises(ValueError):
+                repair.answer(Response(invalid, kind="text/event-stream"))
+        self.assertEqual(repair.answer(Response(delta + terminal + "data: [DONE]\n\n",
+                                                kind="text/event-stream")), text)
 
     def test_response_size(self):
         with patch.object(repair, "RESPONSE_LIMIT", 12):

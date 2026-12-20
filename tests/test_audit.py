@@ -1,0 +1,131 @@
+"""Offline coverage for the independent reviewer and candidate-bound gate."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from ci import audit, repair
+
+
+class AuditTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.desktop = "docker.io/nousresearch/hermes-agent:v1.0.8-desktop@sha256:" + "a" * 64
+        self.revision = "b" * 40
+        self.candidate = self.root / "candidate"
+        image = self.root / "image"
+        image.mkdir()
+        self.candidate.mkdir()
+        self.original = self.root / "original"
+        sums = []
+        for name in repair.FILES:
+            path = self.original / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = b"def model_supports_fast_mode(model):\n    return False\n"
+            path.write_bytes(data)
+            sums.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+        self.reference = (
+            f"--- a/{repair.FILES[0]}\n+++ b/{repair.FILES[0]}\n@@ -1,2 +1,2 @@\n"
+            " def model_supports_fast_mode(model):\n-    return False\n+    return bool(model)\n"
+        )
+        (image / "test_tiers.py").write_text("test fixture\n")
+        (image / "tiers.patch").write_text(self.reference)
+        (self.candidate / "tiers.patch").write_text(self.reference)
+        for lock in ("before.sha256", "after.sha256"):
+            (self.candidate / lock).write_text("".join(sums))
+        self.digest = audit.fingerprint(self.candidate)
+        self.output = self.root / "output"
+        self.approved = {"decision": "approve", "candidate_sha256": self.digest, "issues": []}
+        values = {
+            "RUNNER_TEMP": str(self.root), "GITHUB_OUTPUT": str(self.output),
+            "DESKTOP": self.desktop, "GITHUB_SHA": self.revision,
+            "SUB2API_BASE_URL": "https://bridge.invalid/v1", "SUB2API_API_KEY": "fixture-auth",
+            "SUB2API_MODEL": "fixture-model", "SUB2API_REASONING_EFFORT": "fixture-effort",
+        }
+        context = patch.dict(os.environ, values, clear=True)
+        context.start()
+        self.addCleanup(context.stop)
+
+    @patch("ci.repair.request")
+    def test_explicit_independent_approval_on_unchanged_or_repaired_patch(self, request):
+        request.return_value = self.approved.copy()
+        audit.main(self.root)
+        self.assertEqual(self.output.read_text(), f"approved={self.digest}\n")
+        call = request.call_args
+        self.assertEqual(call.kwargs["instructions"], audit.INSTRUCTIONS)
+        self.assertNotEqual(call.kwargs["instructions"], repair.INSTRUCTIONS)
+        data = json.loads(call.args[0])
+        self.assertEqual(data["reference_patch"], "Identical to candidate_patch.")
+        self.assertEqual(data["candidate_patch"], self.reference)
+        self.assertEqual(data["main_revision"], self.revision)
+        self.assertEqual(data["official_desktop"], self.desktop)
+        self.assertIn("model_supports_fast_mode", data["upstream_speed_context"][repair.FILES[0]][0])
+        self.assertNotIn("fixture-auth", call.args[0])
+        self.output.unlink()
+        modified = self.reference.replace("bool(model)", "bool(str(model or '').strip())")
+        (self.candidate / "tiers.patch").write_text(modified)
+        repaired_digest = audit.fingerprint(self.candidate)
+        request.return_value = dict(self.approved, candidate_sha256=repaired_digest)
+        audit.main(self.root)
+        self.assertEqual(self.output.read_text(), f"approved={repaired_digest}\n")
+        data = json.loads(request.call_args.args[0])
+        self.assertEqual(data["reference_patch"], self.reference)
+        self.assertEqual(data["candidate_patch"], modified)
+
+    @patch("ci.repair.request")
+    def test_unclean_verdict_and_service_failure_never_create_approval(self, request):
+        for bad in (None, [], "approve", {"decision": "approve"}, dict(self.approved, decision="reject"),
+                    dict(self.approved, issues=""), dict(self.approved, issues=["problem"]),
+                    dict(self.approved, candidate_sha256="0" * 64), dict(self.approved, extra=True)):
+            request.return_value = bad
+            with self.assertRaises(ValueError):
+                audit.main(self.root)
+            self.assertFalse(self.output.exists())
+        request.reset_mock()
+        request.side_effect = TimeoutError("fixture service outage")
+        with self.assertRaises(TimeoutError):
+            audit.main(self.root)
+        request.assert_called_once()
+        self.assertFalse(self.output.exists())
+
+    @patch("ci.repair.request")
+    def test_reject_changed_or_wrong_sources(self, request):
+        def change_candidate(*args, **kwargs):
+            (self.candidate / "after.sha256").write_text("modified after review")
+            return self.approved
+        request.side_effect = change_candidate
+        with self.assertRaises(ValueError):
+            audit.main(self.root)
+        self.assertFalse(self.output.exists())
+        request.reset_mock()
+        origin = self.original / repair.FILES[0]
+        origin.write_text("changed\n")
+        with self.assertRaises(ValueError):
+            audit.main(self.root)
+        request.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    @patch("ci.repair.request")
+    def test_source_containing_private_service_is_rejected_before_request(self, request):
+        name = repair.FILES[0]
+        path = self.original / name
+        current = path.read_bytes()
+        updated = current + b"# https://bridge.invalid/v1\n"
+        path.write_bytes(updated)
+        lock = self.candidate / "before.sha256"
+        lock.write_text(lock.read_text().replace(hashlib.sha256(current).hexdigest(),
+                                                hashlib.sha256(updated).hexdigest()))
+        with self.assertRaises(ValueError):
+            audit.main(self.root)
+        request.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,9 +8,11 @@ import sys
 
 if __package__:
     from .resolve import pending_repair
+    from .bundle import fingerprint
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from resolve import pending_repair
+    from bundle import fingerprint
 
 
 def api(path, body=None):
@@ -21,6 +23,8 @@ def api(path, body=None):
 
 
 def main():
+    if fingerprint(Path("candidate")) != os.environ["EXPECTED"]:
+        raise SystemExit("Candidate mismatch")
     key = os.environ["REPAIR_KEY"]
     if not re.fullmatch(r"v\d+\.\d+\.\d+-[a-f0-9]{16}",key):
         raise SystemExit("Unexpected repair key")
@@ -29,8 +33,7 @@ def main():
         raise SystemExit("Main changed. Run a fresh check.")
     head = "repair/" + key
     if pending_repair(api, os.environ["GITHUB_REPOSITORY"], key):
-        print("A repair PR is already open.")
-        return
+        raise SystemExit("A repair PR is already open.")
     original = api("git/commits/" + sha)["tree"]["sha"]
     entries = []
     for name in ("tiers.patch","after.sha256","before.sha256"):
@@ -53,9 +56,15 @@ def main():
     url = os.environ["GITHUB_SERVER_URL"]+"/"+os.environ["GITHUB_REPOSITORY"]+"/actions/runs/"+os.environ["GITHUB_RUN_ID"]
     pr = api("pulls", {"title":title,"head":head,"base":"main","draft":True,
           "body":"AI-assisted compatibility candidate. The offline checks passed on both Linux architectures. "
-                 "Review all hunks and both hash lists before merging. No package was published by this run.\n\n"
+                 "Automatic merge requires independent AI approval and all checks on these exact files.\n\n"
                  "Official image: `"+os.environ["DESKTOP"]+"`\n\n[Validation run]("+url+")"})
-    print("Opened draft PR",pr["number"])
+    if not (type(pr["number"]) is int and pr["number"] > 0 and re.fullmatch(r"[a-f0-9]{40}", commit)
+            and re.fullmatch(r"[a-f0-9]{40}", tree)):
+        raise SystemExit("Unexpected GitHub response")
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
+        for field, value in dict(number=pr["number"], head=commit, tree=tree, branch=head).items():
+            print(f"{field}={value}", file=out)
+    print("Opened draft PR", pr["number"])
 
 
 if __name__=="__main__":
