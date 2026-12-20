@@ -247,7 +247,13 @@ const pairingErrors: Record<string, string> = {
   forbidden: '手机已取消授权，请重新配对。',
   expired_cert: '配对证书已过期，请重新配对。',
   other_active: '另一台 Hermes 正在接收消息，请先在那里关闭消息平台。',
-  rate_limited: '配对尝试过于频繁，请稍后再试。'
+  rate_limited: '配对尝试过于频繁，请稍后再试。',
+  unsafe_storage: '无法安全保存或读取配对凭据。请检查 Hermes 数据目录的属主和权限。',
+  busy: '已有配对操作正在处理。请稍等片刻，再刷新配对状态。',
+  dependency_missing: '当前 Hermes 镜像缺少配对组件。请升级 Docker-Hermes。',
+  invalid_response: '无法验证手机返回的配对信息。请先刷新并核对两端的绑定状态。',
+  pairing_unavailable: 'Hermes 暂时无法完成配对。请先刷新配对状态。若仍异常，请检查 Hermes 服务。',
+  invalid_request: 'Hermes 无法处理这次配对请求。请刷新页面并核对 WebUI 和服务的版本。'
 }
 
 function pairingError(error: unknown, fallback: string) {
@@ -336,8 +342,9 @@ function PairingPanel({ route, setup, targetKey }: { route: string | null; setup
       if (generation.current !== current || !stillTargeted()) return
       setStatus(next)
       setUnavailable(false)
-    } catch {
+    } catch (err) {
       if (generation.current !== current || !stillTargeted()) return
+      setError(pairingError(err, ''))
       setUnavailable(true)
     } finally {
       if (generation.current === current) setLoading(false)
@@ -461,7 +468,7 @@ function PairingPanel({ route, setup, targetKey }: { route: string | null; setup
             <RefreshCw aria-hidden className={loading ? 'animate-spin' : undefined} />
           </Button>
         </div>
-        {unavailable && (
+        {unavailable && !error && (
           <p className={'mt-2 ' + caption}>暂时无法读取配对状态。请确认 Hermes 已安装支持 App 配对的 WeChat Native 版本。</p>
         )}
         {status?.paired && !unavailable && (

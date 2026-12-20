@@ -16,6 +16,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from nas_modes import nas_file_modes
 from wechat_native import pairing_client as pairing
 
 
@@ -228,6 +229,32 @@ class PairingTransportTests(unittest.TestCase):
             pairing.renew(endpoint, self.device)
         self.assertEqual(exc.exception.code, "invalid_response")
         self.assertEqual(certificate.read_bytes(), old)
+        self.assertEqual(list(self.device.glob(".renew-*")), [])
+
+    def test_nas_credentials_and_renewal_are_private(self):
+        with nas_file_modes():
+            endpoint, _, _ = self.enroll()
+            self.assertTrue(pairing.renew(endpoint, self.device))
+        modes = {p.name: stat.S_IMODE(p.stat().st_mode) for p in self.device.iterdir()}
+        self.assertEqual(modes, dict.fromkeys(("ca.pem", "client.pem", "client.key", "delivery.key", "binding.json"), 0o600))
+
+    def test_unsafe_mount_rejected_before_consuming_token(self):
+        with nas_file_modes(), patch.object(os, "fchmod", return_value=None):
+            with self.assertRaises(pairing.PairingError) as exc:
+                self.enroll()
+        self.assertEqual(exc.exception.code, "unsafe_storage")
+        self.assertEqual(self.peer.calls, [])
+        self.assertEqual(list(self.device.iterdir()), [])
+
+    def test_nas_renewal_mode_failure_preserves_existing_cert(self):
+        endpoint, _, _ = self.enroll()
+        certificate = self.device / "client.pem"
+        previous = certificate.read_bytes()
+        with nas_file_modes(), patch.object(os, "fchmod", side_effect=PermissionError):
+            with self.assertRaises(pairing.PairingError) as exc:
+                pairing.renew(endpoint, self.device)
+        self.assertEqual(exc.exception.code, "unsafe_storage")
+        self.assertEqual(certificate.read_bytes(), previous)
         self.assertEqual(list(self.device.glob(".renew-*")), [])
 
     def test_renewal_starts_in_the_final_seven_days_and_cleans_up_a_failed_replace(self):

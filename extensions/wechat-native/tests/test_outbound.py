@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from nas_modes import nas_file_modes
 from test_inbound import picture
 from test_phone_media import MP4_FTYP
 from wechat_native.outbound import Spool, Unsendable, has_media, stage_response
@@ -72,6 +73,12 @@ class OutboundTests(unittest.IsolatedAsyncioTestCase):
                 self.spool.discard(copy)
                 self.assert_empty()
                 self.assertEqual(path.read_bytes(), b"changed after staging")
+
+    def test_nas_snapshot_is_not_executable(self):
+        source = self.write(self.docs / "attachment.txt")
+        with nas_file_modes():
+            item = self.spool.snapshot(source, self.home, False)
+        self.assertEqual(Path(item["path"]).stat().st_mode & 0o7777, 0o600)
 
     def test_reject_still_or_spoofed_images_and_unsafe_display_names(self):
         for name, data in (("still.gif", picture("GIF")), ("fake.gif", picture("PNG")),

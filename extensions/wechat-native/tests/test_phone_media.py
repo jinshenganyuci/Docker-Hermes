@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from nas_modes import nas_file_modes
 from test_phone import BINDING, ENDPOINT, HEADERS, OTHER, Reply
 from wechat_native.phone import Phone, PhoneError
 from wechat_native.transport_media import _CHUNK
@@ -209,6 +210,13 @@ class MediaTest(unittest.TestCase):
             self.assertEqual(call.args, ("GET", "/v1/media/" + MEDIA))
             self.assertEqual(call.kwargs["headers"]["Range"], f"bytes={start}-{len(data)-1}")
             self.assertEqual(call.kwargs["headers"]["If-Range"], '"' + digest(data) + '"')
+
+    def test_nas_download_publishes_non_executable_attachment(self):
+        data = b"sample document"
+        self.wire(pickup(data), download(data))
+        with nas_file_modes():
+            result = self.phone.fetch_media(EVENT, self.home)
+        self.assertEqual(result["path"].stat().st_mode & 0o7777, 0o600)
 
     def test_non_ready_never_fetches_bytes(self):
         for state, expected in (("pending", "media_pending"), ("unavailable", "media_unavailable"),
