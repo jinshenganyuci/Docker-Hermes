@@ -2,6 +2,20 @@ name: Review checks
 on:
   pull_request:
     branches: [main]
+    # Pure data PRs also have a base-only harness in patch-review.yml.
+    # Bot PRs explicitly dispatch this test at their immutable commit.
+    paths-ignore:
+      - 'image/tiers.patch'
+      - 'image/before.sha256'
+      - 'image/after.sha256'
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        type: string
+        required: true
+      expected_desktop:
+        type: string
+        required: true
 permissions:
   contents: read
 
@@ -19,6 +33,8 @@ jobs:
       - name: Resolve stable desktop
         id: up
         env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EXPECTED_DESKTOP: ${{ inputs.expected_desktop }}
           GH_TOKEN: ${{ github.token }}
         run: python3 ci/resolve.py
       - name: Unprivileged patch verification
