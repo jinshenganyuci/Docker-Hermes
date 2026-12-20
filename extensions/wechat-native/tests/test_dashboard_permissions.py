@@ -172,3 +172,35 @@ class PermissionsAPI(unittest.IsolatedAsyncioTestCase):
         result = await self.client.post("/permissions/mcp", json=dict(self.change, fingerprint="b" * 64))
         self.assertEqual(result.status_code, 409)
         self.assertFalse(self.profiles.writes)
+
+
+class DeliveryDirectoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_search_keeps_distinct_targets_without_granting_access(self):
+        self.enterContext(patch.object(plugin_api, "enabled", return_value=True))
+        self.enterContext(patch.object(plugin_api, "configured", return_value=True))
+        app = FastAPI()
+        app.include_router(plugin_api.router)
+        phone = Mock()
+        phone.contacts.return_value = {"items": [
+            {"target": {"type": "contact", "id": "wxid_one"}, "nickname": "同名", "is_friend": True},
+            {"target": {"type": "room", "id": "123@chatroom"}, "nickname": "同名", "secret": "private"},
+            {"target": {"type": "contact", "id": "wxid_unknown"}, "nickname": "同名", "is_friend": False},
+            {"target": {"type": "room", "id": "wrong"}, "nickname": "同名"},
+        ], "next_cursor": "more"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            with (patch.object(plugin_api, "Service", return_value=SimpleNamespace(phone=phone)),
+                  patch.object(plugin_api, "owner_id", return_value="admin") as owner):
+                url = "/delivery/targets"
+                for profile in ("friend", "default&profile=friend"):
+                    self.assertEqual((await client.post(url+"?profile="+profile, json={"q": "同名"})).status_code, 403)
+                phone.contacts.assert_not_called()
+                res = await client.post(url+"?profile=default", json={"q": "同名"})
+                self.assertEqual(res.status_code, 200)
+                self.assertTrue(res.json()["restricted"])
+                self.assertEqual([r["target"]["id"] for r in res.json()["items"]], ["wxid_one", "123@chatroom"])
+                self.assertEqual(res.json()["next_cursor"], "more")
+                self.assertNotIn("private", res.text)
+                self.assertEqual(res.headers["cache-control"], "no-store")
+                phone.replace_people.assert_not_called()
+                owner.side_effect = ["admin", "another"]
+                self.assertEqual((await client.post(url, json={"q": "同名"})).status_code, 403)

@@ -45,7 +45,8 @@ class Service:
         if (data["kind"] == "text"
                 and _VOICE_COMMAND.match(_COMMAND_REFERENCES.sub("", data["text"].lstrip()).lstrip())):
             return _VOICE_REPLY
-        if is_favorite_command(event):
+        from .proactive import is_command as is_send_command
+        if is_favorite_command(event) or is_send_command(event):
             # Dispatch through the async adapter. A phone query must never
             # hold the Pump's lock or delay another conversation.
             return dispatch(event, token)
@@ -64,12 +65,18 @@ class Service:
         return {**state, "online": online, "owner_dm_only": self.owner_dm_only}
 
     def run(self, stop, dispatch):
+        from .dispatch import reconcile_pending
+
         def reconcile():
             while not stop.is_set():
                 try:
                     self.access.sync()
                 except AccessError:
                     logger.warning("permission_sync_pending")
+                try:
+                    reconcile_pending(self)
+                except Exception as exc:
+                    logger.warning("delivery_reconcile_pending (%s)", type(exc).__name__)
                 stop.wait(30)
 
         monitor = threading.Thread(target=reconcile, daemon=True, name="wn-grants")

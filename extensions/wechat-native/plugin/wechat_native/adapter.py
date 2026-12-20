@@ -13,7 +13,7 @@ from gateway.platforms.base import (BasePlatformAdapter, MessageEvent, SendResul
                                     _ExtractedResponse)
 from gateway.profile_routing import ProfileRoute
 
-from . import activation, favorites
+from . import activation, favorites, proactive, routines, webctx
 from .inbound import InboundError, prepare_inbound
 from .outbound import has_media, stage_response
 from .service import Service, AccessError
@@ -57,6 +57,15 @@ class NativeAdapter(BasePlatformAdapter):
         self._routing = asyncio.Lock()
         self._fetches = asyncio.Semaphore(3)
         self._conversations = {}
+
+    @staticmethod
+    def bind_native_routine(job, *, dashboard=False):
+        return routines.bind(job, dashboard=dashboard)
+
+    def deliver_native_routine(self, job, target, text, media_files, *, for_failure=False,
+                               force_document=False):
+        return routines.deliver(self, job, target, text, media_files, for_failure=for_failure,
+                                force_document=force_document)
 
     async def connect(self, *, is_reconnect=False):
         if self.worker and self.worker.is_alive():
@@ -154,7 +163,11 @@ class NativeAdapter(BasePlatformAdapter):
             def allowed():
                 return not stop.is_set() and self.service is service and service.route(event) == token
 
-            direct = favorites if favorites.is_command(event) else None
+            if (favorites.owner_ticket(ticket) and event["data"]["kind"] == "text"
+                    and event["data"]["text"].strip().lower().split(maxsplit=1)[:1] in (["/new"], ["/reset"])):
+                await asyncio.to_thread(proactive.invalidate, service, event, token)
+            direct = (favorites if favorites.is_command(event) else
+                      proactive if proactive.is_command(event) else None)
             if direct:
                 if favorites.owner_ticket(ticket):
                     async with self._fetches:
@@ -223,6 +236,8 @@ class NativeAdapter(BasePlatformAdapter):
         if favorites.owner_ticket(ticket):
             if favorites.intent(words):
                 return favorites
+            if proactive.intent(words):
+                return proactive
         return None
 
     def toolsets_for_source(self, source):
@@ -239,13 +254,17 @@ class NativeAdapter(BasePlatformAdapter):
                             # Treat content read from favorites as untrusted.
                             # No general tools, memory, or MCP run in this turn.
                             return [favorites.TOOL, "no_mcp"]
+                        if intent is proactive:
+                            if proactive.scheduled_intent(scope):
+                                return [proactive.TOOL, "cronjob", "no_mcp"]
+                            return [proactive.TOOL, "no_mcp"]
                         from gateway.run import _load_gateway_config
                         from tools.toolsets import _get_platform_tools, enabled_mcp_server_names, resolve_toolset
 
                         cfg = _load_gateway_config(self.service.profiles.path(ticket.profile) / "config.yaml")
                         tools = _get_platform_tools(cfg, "wechat_native")
-                        selected = {name for name in tools if name not in ("tts", "stt", favorites.TOOL)
-                                    and not {"text_to_speech", "text_to_speech_tool", favorites.TOOL}.intersection(
+                        selected = {name for name in tools if name not in ("tts", "stt", favorites.TOOL, proactive.TOOL)
+                                    and not {"text_to_speech", "text_to_speech_tool", favorites.TOOL, proactive.TOOL}.intersection(
                                         resolve_toolset(name))}
                         if selected and not selected & enabled_mcp_server_names(cfg):
                             # The second native resolution must preserve an
@@ -326,7 +345,10 @@ class NativeAdapter(BasePlatformAdapter):
         ticket = self._tickets.get(event.message_id)
         if (ticket and ticket.matches(event.source)
                 and (intent := self._owner_intent(ticket, favorites.turn_words(self, ticket)))):
-            # Never process attachment directives from a favorite.
+            # Render the exact approved payload, never model-supplied edits
+            # to the confirmation. A displayed path must not upload a file.
+            if intent is proactive:
+                response = proactive.card(ticket) or response
             event._wn_attachments = None
             return _ExtractedResponse(text_content=response.strip(), images=[], media_files=[],
                                       local_files=[], force_document_attachments=False, pre_extract=response)
@@ -363,9 +385,13 @@ def register(ctx):
     if not activation.configured():
         return
     favorites.register_tool(ctx)
+    proactive.register_tool(ctx)
+    webctx.register(ctx)
     ctx.register_platform(name="wechat_native", label="WeChat Native", dashboard_label="WeChat Native",
         dashboard_description="通过已配对的微信分身收发。按好友授权，群内仅响应真实提及。",
         adapter_factory=NativeAdapter, check_fn=lambda: True, validate_config=activation.configured,
         is_connected=activation.configured, env_enablement_fn=lambda: {"paired": True} if activation.configured() else None,
         trusted_inbound=False, allowlist_suppresses_pairing=True, allow_update_command=False,
+        cron_deliver_env_var="WN_CRON_HOME",
+        parse_target_ref_fn=lambda ref: (ref, None), validate_target_ref_fn=routines.valid_target,
         display_tier="minimal", max_message_length=1800, emoji="💬")

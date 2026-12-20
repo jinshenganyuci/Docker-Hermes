@@ -74,5 +74,6 @@ class ActivationTests(unittest.TestCase):
         ctx.register_platform.assert_called_once()
         self.assertEqual(ctx.register_platform.call_args.kwargs['name'], 'wechat_native')
         self.assertEqual({call.kwargs['name'] for call in ctx.register_tool.call_args_list},
-                         {'wechat_favorites'})
-        ctx.register_hook.assert_not_called()
+                         {'wechat_favorites', 'wechat_send'})
+        self.assertEqual({call.args[0] for call in ctx.register_hook.call_args_list},
+                         {'pre_llm_call', 'transform_llm_output'})
