@@ -4,7 +4,7 @@
 
 以 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) 的稳定版 Desktop 为基础，构建独立维护的 **full-r3** 全能镜像。单容器保留官方 Gateway、Webapp、定时调度与虚拟桌面入口。本项目与上游官方发行版独立。
 
-> 本次微信 0.10.0 更新由 GitHub Actions 构建，Debian 核验并发布 `linux/amd64` 镜像。对应的 `latest`、版本和提交标签都只含 amd64。使用其他架构时请保留原镜像摘要，拉取前先检查目标标签的平台。
+> 本次微信 0.11.0 更新由 GitHub Actions 构建，Debian 核验并发布 `linux/amd64` 镜像。对应的 `latest`、版本和提交标签都只含 amd64。使用其他架构时请保留原镜像摘要，拉取前先检查目标标签的平台。
 
 ## 首次使用
 
@@ -24,7 +24,7 @@ docker compose up -d --pull never
 
 ## 内置 WeChat Native
 
-微信通道、中文管理页、主动发送确认和原生例行任务投递已随镜像分发。使用原有基础 Compose 的实例，可在备份后直接升级，保留现有 `./data` 与 `./workspace`。无需克隆仓库、编译前端或另挂插件。
+微信通道、中文管理页、主动发送和原生例行任务投递已随镜像分发。使用原有基础 Compose 的实例，可在备份后直接升级，保留现有 `./data` 与 `./workspace`。无需克隆仓库、编译前端或另挂插件。
 
 ```bash
 docker compose pull hermes && docker compose up -d hermes
@@ -35,7 +35,11 @@ docker compose exec -T hermes cat /opt/hermes/.wechat-native-builtin  # 应输�
 
 会话可以自动归入微信项目。聊天过程提示由原有管理页控制，单聊的原生“正在输入”需要手机端 Hook 和守护进程均支持 0.9.0。升级容器不会更新手机端。
 
-0.10.0 支持桌面和网页端的主动发送确认。可选的 stdio MCP 只创建草稿。默认仅允许向本人和文件传输助手主动发送。向好友或群主动发送需要主档案和当前手机配对分别授权，每次发送仍需确认。手机端外发开关需要新版守护进程和独立面板，群内原生 @ 还需要新版 Hook。详见[本次锁定版本的说明](https://github.com/jinshenganyuci/WeChat-Native/blob/940c4237a17d421b5e88de852b180a3ac2ecdffb/extensions/wechat-native/README.md)。
+**0.11.0 的发送确认有变化。** 管理员本人在桌面端或 WebUI 登录主智能体 `default`，明确指定收件人和内容后即可直接发送。重名时，在同一对话选择候选人即发送。管理员在微信私聊中向其他好友或群代发仍需确认码。内置 MCP 与原生工具沿用相同授权，独立的 stdio MCP 只创建草稿。
+
+默认仅允许主动发给本人和文件传输助手。向好友或群发送需要同时开启主档案和当前手机配对的外发授权。已设置的 `WN_DELIVERY_SCOPE=confirmed` 控制外发范围，桌面端和 WebUI 不再逐条要求确认码。群内原生 @ 仍需配套手机端支持。
+
+条件定时任务绑定一个微信收件人，运行时校验签名。有更新才推送，无更新可保持静默。旧任务若未绑定微信目标，需在主智能体中指定收件人并保存。详见[本次锁定版本的说明](https://github.com/jinshenganyuci/WeChat-Native/blob/be7c1ffb92b43af780f62d1c40d3c1eaf275960f/extensions/wechat-native/README.md)。
 
 ## 功能
 
@@ -225,10 +229,10 @@ Sub2API 未配置、超时、非 200、截断、拒绝、结果不明确、摘�
 |---|---|---|
 | `speed-patch` | 只在解析出的官方 Desktop 摘要上校验四个上游文件、速度补丁和 216 个模拟请求 | 只有原有预检能标记可修复故障，AI 仍只可提交速度补丁及两份哈希文件 |
 | `wechat-runtime` | 在原版 Desktop 上仅挂载两个项目归类适配文件，验证插件发现、授权、原生消息、媒体、配对、好友隔离、进度与项目归类 | 检查 WeChat-Native 的运行时接口 |
-| `wechat-ui` | 仅在原版前端解析冻结依赖，再断网运行 UI 补丁幂等检查、路由测试、至少 21 项 React 配对与进度组件测试和 5 项侧栏群标识测试 | 检查 Webapp 接入点及组件，任何跳过均失败 |
+| `wechat-ui` | 仅在原版前端解析冻结依赖，再断网运行 UI 补丁幂等检查、路由测试、至少 23 项 React 配对、进度与投递组件测试和 5 项侧栏群标识测试 | 检查 Webapp 接入点及组件，任何跳过均失败 |
 | `wechat-cron` | 在临时目录生成四个定时任务覆盖文件，单独验证签名、收件人和草稿 | 检查定时任务适配层 |
 | `image-dependencies` | 构建 `full` 阶段，检查官方 Python 环境、原生库、桌面工具、Office、OCR、字体和媒体处理 | 检查上游环境及镜像附加工具 |
-| `integrated-image` | 对最终镜像核对锁文件、六份原版宿主文件备份、补丁和资产，验证内置插件、完整回归、真实 Gateway 与模拟手机 | 任一失败禁止推进镜像 |
+| `integrated-image` | 对最终镜像核对锁文件、六份原版宿主文件备份、八份运行时文件和前端资源，验证内置插件、完整回归、真实 Gateway 与模拟手机 | 任一失败禁止推进镜像 |
 
 每轮只从 Hermes 官方最新正式发布解析一次 Desktop 版本和不可变镜像摘要，排除预发布与草稿。六项检查和可选 Compose 覆盖安装共用这份摘要。上游文件变化时明确报错并暂停推进，待审查后更新适配层。禁止回退到历史镜像或跳过暂停草稿用例。历史数据、工作区和证书的迁移验证仍保留。
 
