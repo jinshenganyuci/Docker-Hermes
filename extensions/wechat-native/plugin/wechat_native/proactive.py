@@ -13,7 +13,7 @@ import unicodedata
 
 from . import favorites, proactive_pending as pending
 from .access import AccessError, _person
-from .outbound import attachment_hint
+from .outbound import Unsendable, attachment_hint
 from .proactive_pending import Invalid, digest
 
 TOOL = "wechat_send"
@@ -22,6 +22,9 @@ _UNAVAILABLE = "无法核实本次请求的结果，请先检查微信或任务�
 _CONTROL = re.compile(r"/?(?:(确认|取消)发送[ \t]+([a-fA-F0-9]{8})|选择发送[ \t]+([a-fA-F0-9]{8})[ \t]+([1-9][0-9]?))")
 _SEND = re.compile(r"发给|发送|发(?:个|一|下|条|图|文|视|语|到|消息|微信)|转发|通知|推送|传给|捎给|告诉|提醒|给.{1,80}?发|\bsend\b", re.I)
 _LOOKUP = re.compile(r"通讯录|联系人|微信好友|微信群|群聊|群名|群号|wxid|微信号|(?:找|搜|查).{0,30}微信", re.I)
+_SEND_TO = r"(?:转?发(?:送|(?:个|一条)?(?:消息|微信))?(?:给|到)|传给|推送(?:给|到)|\bsend\s+to)"
+_ADDRESSEE = re.compile(rf"给[^给，。！？、,!?；;\n]{{1,128}}?(?:转?发|传送|推送)|{_SEND_TO}", re.I)
+_RECIPIENT_END = r"(?=$|[\s，。！？、,!?；;]|[一这那][条张份个段组套则])"
 _SCHEDULE = re.compile(r"定时|例行|每(?:隔)?[0-9一二三四五六七八九十半两]*(?:天|日|周|月|晚|早|小时|分钟|秒)|"
                        r"明[天早晚]|后天|今[天早晚](?:[^，。！？]{0,12})[0-9一二三四五六七八九十两]+[点时]|"
                        r"(?<!\d)[0-9]{1,2}[：:][0-9]{2}(?!\d)|分钟后|小时后|到点|\bcron\b", re.I)
@@ -41,7 +44,7 @@ def _control(text):
 
 def _instructions(text):
     # Leave HH:MM intact while separating customary message-body delimiters.
-    return re.split(r"(?<!\d)[：:]|[：:](?!\d)|[「“]", text, maxsplit=1)[0]
+    return re.split(r"(?<!\d)[：:]|[：:](?!\d)|[「“]|(?:正文|内容)(?:是|为)", text, maxsplit=1)[0]
 
 
 def intent(text):
@@ -54,12 +57,12 @@ def intent(text):
             (_SEND.search(instruction) or _ROUTINE.search(instruction))):
         return True
     # "给我发张照片" in an ordinary conversation is a reply request.
-    if (re.search(r"给我发|发送?给我", text) and not _LOOKUP.search(text)
-            and not re.search(r"微信|文件助手|文件传输助手|filehelper|@chatroom|wxid_", text, re.I)):
+    if (re.search(r"给我发(?!送?[给到])|发(?:送)?给我", instruction) and not _LOOKUP.search(instruction)
+            and not re.search(r"微信|文件助手|文件传输助手|filehelper|@chatroom|wxid_", instruction, re.I)):
         return False
-    return bool(_LOOKUP.search(text) or (_SEND.search(text) and re.search(
-        r"微信|文件助手|文件传输助手|filehelper|群|@chatroom|wxid_|发给|发送给|给.{1,80}?发|转发给|告诉.{1,30}[，：:]",
-        text, re.I)))
+    return bool(_LOOKUP.search(instruction) or (_SEND.search(instruction) and (
+        _ADDRESSEE.search(instruction) or re.search(
+            r"微信|文件助手|文件传输助手|filehelper|群|@chatroom|wxid_|告诉.{1,30}[，：:]", text, re.I))))
 
 
 def scheduled_intent(text):
@@ -214,23 +217,31 @@ def lookup(service, query):
     return list(hits.values())
 
 
+def _addresses(instruction, names):
+    """Check the addressee in the first delivery phrase, excluding the message body."""
+    hit = _ADDRESSEE.search(instruction)
+    if hit is None:
+        return False
+    label = "(?:" + "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True)) + ")"
+    return bool(re.match(
+        rf"给\s*{label}\s*(?:的微信\s*)?(?:转?发|传送|推送)(?!送?[给到])"
+        rf"|{_SEND_TO}\s*{label}(?:的微信)?{_RECIPIENT_END}",
+        instruction[hit.start():], re.I))
+
+
 def _resolve(service, actor, query):
-    raw = actor.words.casefold()
-    instruction = _instructions(raw)
+    instruction = _instructions(actor.words)
     key = query.casefold()
     if key in _SELF or query == actor.owner:
-        if not (re.search(r"发(?:送)?给我|给我(?:自己)?发|发到我|推送给我|我(?:自己|本人|的微信)|管理员|本人|\bme\b", instruction)
-                or actor.owner.casefold() in instruction):
+        if not _addresses(instruction, _SELF | {actor.owner, "我本人"}):
             raise Invalid("请明确指定发送给管理员本人。")
         return [{"id": actor.owner, "type": "contact", "name": "管理员本人"}]
     if key in _FILE:
-        if not any(name in instruction for name in _FILE):
+        if not _addresses(instruction, _FILE):
             raise Invalid("请明确指定文件传输助手。")
         return [{"id": "filehelper", "type": "contact", "name": "文件传输助手"}]
-    if key not in raw:
-        raise Invalid("请使用本条消息写明的原始姓名、备注、群名或 ID，不能猜测收件人。")
     choices = lookup(service, query)
-    if len(choices) == 1 and choices[0]["id"] == actor.owner and key not in instruction:
+    if len(choices) == 1 and choices[0]["id"] == actor.owner and not _addresses(instruction, {query}):
         raise Invalid("请在发送要求中明确指定管理员本人。")
     return choices
 
@@ -257,14 +268,18 @@ def _payload(service, actor, args, choices):
     files = args.get("media", [])
     if not isinstance(files, list) or len(files) > 10 or (not text.strip() and not files):
         raise Invalid("请提供要发送的文字或最多 10 个附件。")
-    subject = re.sub("文件传输助手|文件助手|filehelper", "", actor.words, flags=re.I)
-    if files and not re.search(r"附件|图片?|动图|表情|视频|文件|文档|gif|\.\w{2,5}\b|photo|image|file|video", subject, re.I):
-        raise Invalid("请明确指定要发送的附件。")
     payload = dict(choices=choices, text=text, media=[])
+    if not files:
+        return payload
     try:
+        # A tool argument hasn't passed through the Gateway's MEDIA extractor.
+        from gateway.platforms.base import validate_media_delivery_path
         for filename in files:
-            path = Path(_value(filename, 4096))
-            item = service.spool.snapshot(path, service.profiles.path("default"), True)
+            path = Path(_value(filename, 4096)).expanduser().absolute()
+            resolved = validate_media_delivery_path(str(path))
+            if not resolved:
+                raise Unsendable("文件不存在，或 Hermes 的媒体策略不允许发送此文件。")
+            item = service.spool.snapshot(Path(resolved), service.profiles.path("default"), True, filename=path.name)
             payload["media"].append(item)
     except Exception as exc:
         pending.discard(service, payload)
@@ -290,7 +305,10 @@ def _preview(body, code):
             lines += ["拟发送正文", body["text"]]
         for file in body["media"]:
             size = Path(file["path"]).stat().st_size
-            lines += [f"附件　{file['filename']} · {file['type']} · {size} 字节", "SHA-256 " + file["sha256"]]
+            label = {"video": "视频", "native_gif": "GIF", "image": "图片", "file": "文件"}[file["type"]]
+            if file["type"] != "file":
+                label += "（不兼容时发送原文件）"
+            lines += [f"附件　{file['filename']} · {label} · {size} 字节", "SHA-256 " + file["sha256"]]
     lines += ["请在当前对话 10 分钟内单独回复", f"选择发送 {code} 序号" if many else f"确认发送 {code}", f"取消发送 {code}"]
     return "\n".join(lines)
 
@@ -377,15 +395,14 @@ def _request(service, actor, args):
     if not intent(actor.words):
         raise Invalid("请先明确要求查找微信联系人或发送微信消息。")
     if args["action"] == "search":
-        if query.casefold() not in actor.words.casefold():
-            raise Invalid("请提供本轮要查找的联系人或群名称。")
         rows = lookup(service, query)
         actor.guard(service)
         return {"state": "contacts", "items": rows, "message":
                 ("微信通讯录匹配项\n" + "\n".join(_display(row) for row in rows)) if rows else "没有找到匹配的好友或群。"}
-    if not _SEND.search(actor.words) or _NEGATIVE.search(_instructions(actor.words)):
+    instruction = _instructions(actor.words)
+    if not _SEND.search(instruction) or _NEGATIVE.search(instruction):
         raise Invalid("本轮没有明确的微信发送请求。")
-    if scheduled_intent(actor.words) and args["action"] == "send" and not re.search(r"现在就发|立即发送", actor.words):
+    if scheduled_intent(actor.words) and args["action"] == "send" and not re.search(r"现在就发|立即发送", instruction):
         raise Invalid("检测到定时要求，不能立即发送。请改用定时任务。")
     choices = _resolve(service, actor, query)
     if not choices:
@@ -454,10 +471,12 @@ def _tool(args, **_):
 
 
 def register_tool(ctx):
-    description = ("仅供管理员主动发微信或搜索分身通讯录。target 必须是用户本轮提供的原始称呼、微信 ID、群名、群 ID、"
-                   "我或文件传输助手，切勿自行选择重名候选。send 支持文字、JPEG/PNG、GIF、文件和 MP4 附件。"
-                   "发给其他好友和群时，系统会显示确认单。选择、确认、取消只能由用户在本轮单独输入，工具不得编造。"
-                   "指定好友或群定时投递用 schedule，指定本人用原生 cronjob。缺少成功回执时不要宣称已经发送。")
+    description = ("仅供管理员主动发微信或搜索分身通讯录。本轮须明确要求发送或查找。target 可使用本轮或会话上文明确的"
+                   "姓名、备注、微信 ID、群名或群 ID。重名时使用原始称呼，由用户选择。用户已明确选择候选时使用该候选的 ID。"
+                   "只有本轮明确要求发给本人或文件传输助手，才使用这两个收件人。"
+                   "send 支持文字及附件，图片、GIF 和视频优先原生发送，不兼容时保留原文件。"
+                   "发给其他好友和群时，系统会显示确认单。选择、确认和取消由用户在原对话中另发一条消息完成。"
+                   "指定好友或群定时投递用 schedule，指定本人用原生 cronjob。回执未知时先核实，避免重发或宣称成功。")
     ctx.register_tool(name=TOOL, toolset=TOOL, description=description, handler=_tool,
         default_platforms=("cli", "desktop", "wechat_native_owner_turn"),
         schema={"name": TOOL, "description": description, "parameters": {
@@ -467,7 +486,7 @@ def register_tool(ctx):
                 "target": {"type": "string", "maxLength": 128},
                 "text": {"type": "string", "maxLength": 32000},
                 "media": {"type": "array", "maxItems": 10, "items": {"type": "string"},
-                          "description": "管理员工作区或个人媒体缓存中的绝对路径数组。"},
+                          "description": "要发送的普通文件的绝对路径数组。"},
                 "name": {"type": "string", "maxLength": 120},
                 "prompt": {"type": "string", "maxLength": 10000},
                 "schedule": {"type": "string", "maxLength": 160, "description": "Hermes cronjob 的 schedule 字符串。"},

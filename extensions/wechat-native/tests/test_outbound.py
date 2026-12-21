@@ -27,6 +27,7 @@ class OutboundTests(unittest.IsolatedAsyncioTestCase):
         root = Path(tmp.name).resolve()
         self.owner = root / "owner"
         self.home = self.owner / "profiles/alice"
+        self.other = self.owner / "profiles/bob"
         self.docs = self.home / "cache/documents"
         self.images = self.home / "cache/images"
         for directory in (self.docs, self.images, root / "state"):
@@ -50,20 +51,29 @@ class OutboundTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(list(self.spool.root.iterdir()), [])
 
     @staticmethod
-    def animation(frame_count, size):
+    def animation(frame_count, size, duration=80):
         from PIL import Image
 
         with Image.new("RGB", size, "red") as red, Image.new("RGB", size, "blue") as blue:
             with BytesIO() as buffer:
-                red.save(buffer, format="GIF", save_all=True, duration=80, loop=0,
+                red.save(buffer, format="GIF", save_all=True, duration=duration, loop=0,
                          append_images=[(blue, red)[index % 2] for index in range(frame_count - 1)])
                 data = buffer.getvalue()
         with Image.open(BytesIO(data)) as gif:
             assert gif.n_frames == frame_count
         return data
 
-    def x_gif_scratch(self, home=None):
-        return (home or self.owner) / "cache/scratch/x-gif.aB33qT9_"
+    def assert_snapshot(self, item, filename, data, kind):
+        copy = Path(item["path"])
+        self.assertEqual(item, dict(type=kind, filename=filename, path=str(copy),
+                                    sha256=hashlib.sha256(data).hexdigest()))
+        self.assertEqual(copy.name, filename)
+        self.assertEqual(copy.parent.parent, self.spool.root)
+        self.assertRegex(copy.parent.name, r"^[a-f0-9]{32}$")
+        self.assertEqual(copy.stat().st_mode & 0o7777, 0o600)
+        self.assertEqual(copy.parent.stat().st_mode & 0o7777, 0o700)
+        self.assertEqual(copy.read_bytes(), data)
+        return copy
 
     def test_private_snapshots_preserve_names_hashes_and_original_animation(self):
         gif = picture("GIF", animated=True)
@@ -76,14 +86,7 @@ class OutboundTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(name=path.name):
                 self.write(path, data)
                 item = self.spool.snapshot(path, self.home, False)
-                copy = Path(item["path"])
-                self.assertEqual(item, dict(type=kind, filename=path.name, path=str(copy),
-                                            sha256=hashlib.sha256(data).hexdigest()))
-                self.assertEqual(copy.name, path.name)
-                self.assertEqual(copy.parent.parent, self.spool.root)
-                self.assertRegex(copy.parent.name, r"^[a-f0-9]{32}$")
-                self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
-                self.assertEqual(copy.parent.stat().st_mode & 0o777, 0o700)
+                copy = self.assert_snapshot(item, path.name, data, kind)
                 path.write_bytes(b"changed after staging")
                 self.assertEqual(copy.read_bytes(), data)
                 self.spool.discard(copy)
@@ -97,78 +100,96 @@ class OutboundTests(unittest.IsolatedAsyncioTestCase):
             item = self.spool.snapshot(source, self.home, False)
         self.assertEqual(Path(item["path"]).stat().st_mode & 0o7777, 0o600)
 
-    def test_reject_still_or_spoofed_images_and_unsafe_display_names(self):
-        for name, data in (("still.gif", picture("GIF")), ("fake.gif", picture("PNG")),
-                           ("bad.png", b"not an image")):
-            with self.subTest(name=name), self.assertRaises(Unsendable):
-                self.spool.snapshot(self.write(self.images / name, data), self.home, False)
-            self.assert_empty()
+    def test_reject_unsafe_display_names(self):
         path = self.write(self.docs / "opaque")
         for name in ("../other", "a/b", "a\\b", "bad\nname", "遮\u202e蔽", "文" * 86):
             with self.subTest(name=name), self.assertRaises(PhoneError):
                 self.spool.snapshot(path, self.home, False, filename=name)
         self.assert_empty()
 
-    def test_refuse_other_profiles_hidden_paths_links_and_untrusted_modes(self):
+    def test_friend_can_read_own_cache_and_workspace(self):
+        for source in (self.docs / "allowed.txt", self.home / "workspace/project/result.txt",
+                       self.home / "artifacts/.generated/result.txt"):
+            with self.subTest(source=source):
+                self.write(source)
+                item = self.spool.snapshot(source, self.home, False)
+                self.assert_snapshot(item, source.name, b"test", "file")
+
+    def test_friend_cannot_read_other_profiles_secrets_memories_or_cross_profile_links(self):
         owner = self.write(self.owner / "cache/documents/owner.txt")
         local = self.write(self.docs / "allowed.txt")
+        secret = self.write(self.home / "auth.json")
+        memory = self.write(self.home / "memories/USER.md")
+        other_cache = self.write(self.other / "cache/documents/bob.txt")
+        other_workspace = self.write(self.other / "workspace/result.txt")
         link = self.docs / "file-link"
         link.symlink_to(local)
+        secret_link = self.docs / "shortcut.txt"
+        secret_link.symlink_to(secret)
         tree = self.docs / "dir-link"
-        tree.symlink_to(owner.parent, target_is_directory=True)
+        tree.symlink_to(other_cache.parent, target_is_directory=True)
         hard = self.docs / "hard-link"
-        hard.hardlink_to(owner)
+        hard.hardlink_to(other_workspace)
+        hard_secret = self.docs / "secret-copy.txt"
+        hard_secret.hardlink_to(secret)
         public = self.write(self.docs / "writable.txt")
         public.chmod(0o620)
-        paths = (self.write(self.owner / "cache/images/private.bin"), self.write(self.home / "memories/USER.md"),
-                 self.write(self.docs / ".hidden/key"), self.write(self.docs / ".env"),
-                 Path("relative.txt"), link, tree / owner.name, hard, public)
+        workspace = self.home / "workspace"
+        workspace.mkdir()
+        for source in (link, public, self.write(self.docs / ".hidden/result.jpg"), Path(os.path.relpath(local))):
+            item = self.spool.snapshot(source, self.home, False)
+            self.spool.discard(self.assert_snapshot(item, source.name, b"test", "file"))
+        paths = (owner, secret, memory, other_cache, other_workspace,
+                 workspace / "../../bob/workspace/result.txt", secret_link, tree / other_cache.name, hard, hard_secret)
         for path in paths:
             with self.subTest(path=path), self.assertRaises(Unsendable):
                 self.spool.snapshot(path, self.home, False)
-        with self.assertRaises(Unsendable):
-            self.spool.snapshot(local, self.owner, True)
-        self.spool.root.mkdir()
-        self.spool.root.chmod(0o755)
-        with self.assertRaises(Unsendable):
-            self.spool.snapshot(local, self.home, False)
         self.assert_empty()
 
-    def test_x_gif_scratch_accepts_only_owner_native_gif_in_one_producer_directory(self):
-        gif = picture("GIF", animated=True)
-        scratch = self.x_gif_scratch()
-        valid = self.write(scratch / "animation.gif", gif)
-        writable = self.write(scratch / "writable.gif", gif)
-        writable.chmod(0o620)
-        file_link = scratch / "shortcut.gif"
-        file_link.symlink_to(valid)
-        linked_source = self.write(scratch / "linked-source.gif", gif)
-        hard_link = scratch / "hardlink.gif"
-        hard_link.hardlink_to(linked_source)
-        directory_link = scratch.parent / "x-gif.link123"
-        directory_link.symlink_to(scratch, target_is_directory=True)
-        rejected = (
-            (valid, self.owner, False, None),
-            (self.write(self.x_gif_scratch(self.home) / "foreign.gif", gif), self.owner, True, None),
-            (self.write(scratch.parent / "animation.gif", gif), self.owner, True, None),
-            (self.write(scratch.parent / "other-maker/animation.gif", gif), self.owner, True, None),
-            (self.write(scratch.parent / "x-gif.short/animation.gif", gif), self.owner, True, None),
-            (self.write(scratch.parent / ("x-gif." + "A" * 33) / "animation.gif", gif), self.owner, True, None),
-            (self.write(scratch.parent / "x-gif.a.b123/animation.gif", gif), self.owner, True, None),
-            (self.write(scratch / "nested/animation.gif", gif), self.owner, True, None),
-            (self.write(scratch / ".hidden.gif", gif), self.owner, True, None),
-            (self.write(scratch / "fake-gif.gif", picture("PNG")), self.owner, True, "spoof.txt"),
-            (self.write(scratch / "wrong-suffix.png", gif), self.owner, True, "spoof.gif"),
-            (writable, self.owner, True, None),
-            (file_link, self.owner, True, None),
-            (hard_link, self.owner, True, None),
-            (directory_link / valid.name, self.owner, True, None),
-        )
-        for path, home, owner, filename in rejected:
-            with self.subTest(path=path, owner=owner, filename=filename):
-                with self.assertRaises((Unsendable, PhoneError)):
-                    self.spool.snapshot(path, home, owner, filename=filename)
-                self.assert_empty()
+    def test_private_spool_directory_is_required_for_every_profile(self):
+        local = self.write(self.docs / "allowed.txt")
+        self.spool.root.mkdir()
+        self.spool.root.chmod(0o755)
+        for home, owner in ((self.home, False), (self.owner, True)):
+            with self.subTest(owner=owner), self.assertRaises(Unsendable):
+                self.spool.snapshot(local, home, owner)
+        self.assert_empty()
+
+    def test_owner_can_read_regular_files_without_profile_path_or_mode_restrictions(self):
+        source = self.write(self.owner.parent / "external/.hidden/.result.txt")
+        relative = Path(os.path.relpath(source))
+        file_link = source.parent / "shortcut.txt"
+        file_link.symlink_to(source)
+        directory_link = source.parent.parent / "aliased"
+        directory_link.symlink_to(source.parent, target_is_directory=True)
+        hard_link = source.parent / "hardlink.txt"
+        hard_link.hardlink_to(source)
+        other = self.write(self.other / "workspace/result.txt")
+        sources = [source, relative, file_link, directory_link / source.name, hard_link, other]
+        for mode in (0o664, 0o666, 0o777):
+            external = self.write(source.parent / f"mode-{mode:o}.txt")
+            external.chmod(mode)
+            sources.append(external)
+        for path in sources:
+            with self.subTest(path=path):
+                item = self.spool.snapshot(path, self.owner, True)
+                copy = self.assert_snapshot(item, path.name, b"test", "file")
+                self.assertFalse(os.path.samefile(path, copy))
+
+    def test_owner_can_read_file_owned_by_another_user(self):
+        source = Path("/usr/bin/true").resolve()
+        if not source.is_file() or source.stat().st_uid == os.geteuid():
+            if os.geteuid() != 0:
+                self.skipTest("requires a readable fixture with a different owner")
+            source = self.write(self.owner.parent / "external/foreign-owner.txt")
+            try:
+                source.chmod(0o644)
+                os.chown(source, 65534, -1)
+            except PermissionError:
+                self.skipTest("requires permission to set a different owner")
+        self.assertNotEqual(source.stat().st_uid, os.geteuid())
+        item = self.spool.snapshot(source, self.owner, True)
+        self.assert_snapshot(item, source.name, source.read_bytes(), "file")
 
     def test_sweep_only_expired_attempts_and_never_follow_links(self):
         source = self.write(self.docs / "keep.txt")
@@ -202,52 +223,86 @@ class OutboundTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((event, token), (self.ticket.event, self.ticket.token))
         return parts
 
+    def assert_safe_notice(self, part, sources):
+        self.assertEqual(part["type"], "text")
+        self.assertIn("附件未发送", part["text"])
+        self.assertNotIn(str(self.owner.parent), part["text"])
+        for path in sources:
+            self.assertNotIn(path.name, part["text"])
+
     async def test_owner_x_gif_scratch_stages_original_animation_and_hash(self):
         self.ticket.owner = True
         self.ticket.profile = "default"
         self.service.profiles.path.return_value = self.owner
         gif = self.animation(37, (480, 480))
-        source = self.write(self.x_gif_scratch() / "1234567890123456789.gif", gif)
+        source = self.write(self.owner / "cache/scratch/x-gif.aB33qT9_/1234567890123456789.gif", gif)
         source.chmod(0o700)
         self.assertTrue(await self.stage(source, caption="动图"))
         self.service.profiles.path.assert_called_once_with("default")
         caption, animation = self.parts()
         self.assertEqual(caption, {"type": "text", "text": "动图"})
-        copy = Path(animation["path"])
-        self.assertEqual(animation, dict(type="native_gif", filename=source.name, path=str(copy),
-                                         sha256=hashlib.sha256(gif).hexdigest()))
-        self.assertEqual(copy.parent.parent, self.spool.root)
-        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(copy.read_bytes(), gif)
+        self.assert_snapshot(animation, source.name, gif, "native_gif")
         self.assertEqual(source.read_bytes(), gif)
 
-    async def test_gif_preflight_explains_reason_without_disclosing_attachment_paths(self):
-        self.ticket.owner = True
-        self.ticket.profile = "default"
-        self.service.profiles.path.return_value = self.owner
-        scratch = self.x_gif_scratch()
-        gif = picture("GIF", animated=True)
-        outside = self.write(scratch.parent / "other-maker/rejected-path.gif", gif)
-        writable = self.write(scratch / "rejected-permission.gif", gif)
-        writable.chmod(0o620)
-        still = self.write(scratch / "rejected-still.gif", picture("GIF"))
-        fake = self.write(scratch / "rejected-format.gif", picture("PNG"))
-        truncated = self.write(scratch / "rejected-damaged.gif", b"GIF89a")
-        frames = self.write(scratch / "rejected-frames.gif", self.animation(241, (8, 8)))
-        large = self.write(scratch / "rejected-bytes.gif", gif)
-        with large.open("ab") as stream:
-            stream.truncate((5 << 20) + 1)
-        sources = (outside, writable, still, fake, truncated, frames, large)
+    async def test_gif_magic_preserves_originals_beyond_former_limits(self):
+        still = picture("GIF")
+        animated = picture("GIF", animated=True)
+        self.assertEqual(still[:6], b"GIF87a")
+        self.assertEqual(animated[:6], b"GIF89a")
+        data = (
+            ("still.bin", still),
+            ("header-only.gif", b"GIF89a"),
+            ("long.gif", self.animation(2, (8, 8), duration=31_000)),
+            ("many.gif", self.animation(241, (8, 8))),
+            ("large.gif", animated + bytes((5 << 20) + 1 - len(animated))),
+            ("wide.gif", self.animation(2, (1025, 8))),
+            ("many-pixels.gif", self.animation(17, (1000, 1000))),
+        )
+        sources = [self.write(self.images / name, payload) for name, payload in data]
         self.assertTrue(await self.stage(*sources))
-        parts = self.parts()
-        self.assertEqual(len(parts), len(sources))
-        for part, reason in zip(parts, ("目录", "权限", "单帧", "格式|损坏", "格式|损坏", "240 帧", "5 MiB")):
+        for part, (name, payload) in zip(self.parts(), data, strict=True):
+            with self.subTest(name=name):
+                self.assert_snapshot(part, name, payload, "native_gif")
+
+    async def test_large_jpeg_and_png_are_staged_without_resizing(self):
+        from PIL import Image
+
+        sources = []
+        with Image.new("RGB", (4001, 3000), "red") as image:
+            for fmt, suffix in (("JPEG", ".jpg"), ("PNG", ".png")):
+                with BytesIO() as buffer:
+                    image.save(buffer, format=fmt)
+                    sources.append(self.write(self.images / ("large" + suffix), buffer.getvalue()))
+        self.assertTrue(await self.stage(*sources))
+        for part, source in zip(self.parts(), sources, strict=True):
+            with self.subTest(source=source):
+                self.assert_snapshot(part, source.name, source.read_bytes(), "image")
+
+    async def test_missing_empty_and_nonregular_owner_inputs_have_safe_hints(self):
+        self.ticket.owner = True
+        empty = self.write(self.docs / "no-content.txt", b"")
+        directory = self.docs / "is-a-directory"
+        directory.mkdir()
+        fifo = self.docs / "is-a-fifo"
+        os.mkfifo(fifo)
+        sources = (self.docs / "missing.txt", empty, directory, fifo)
+        self.assertTrue(await self.stage(*sources))
+        for part, reason in zip(self.parts(), ("不存在", "为空", "普通文件", "普通文件"), strict=True):
             with self.subTest(reason=reason):
-                self.assertEqual(part["type"], "text")
+                self.assert_safe_notice(part, sources)
                 self.assertRegex(part["text"], reason)
-                self.assertNotIn(str(self.owner), part["text"])
-                for path in sources:
-                    self.assertNotIn(path.name, part["text"])
+        self.assert_empty()
+
+    async def test_unreadable_owner_input_has_safe_hint(self):
+        self.ticket.owner = True
+        source = self.write(self.docs / "not-readable.txt")
+        source.chmod(0)
+        if os.access(source, os.R_OK):
+            self.skipTest("requires a process without permission to read mode 000 files")
+        self.assertTrue(await self.stage(source))
+        notice, = self.parts()
+        self.assert_safe_notice(notice, (source,))
+        self.assertRegex(notice["text"], "读取|权限")
         self.assert_empty()
 
     async def test_explicit_audio_is_an_unchanged_document_and_never_becomes_a_voice_action(self):
@@ -260,14 +315,23 @@ class OutboundTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(audio["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
         self.assertEqual(Path(audio["path"]).read_bytes(), path.read_bytes())
 
-    async def test_video_corruption_does_not_fall_back_to_a_file(self):
-        bad = self.write(self.home / "cache/videos/bad.mp4", b"not mp4")
-        self.assertTrue(await self.stage(bad))
-        notice, = self.parts()
-        self.assertEqual(notice["type"], "text")
-        self.assertIn("视频未发送", notice["text"])
-        self.assert_empty()
-        self.assertEqual(self.spool.snapshot(bad, self.home, False, document=True)["type"], "file")
+    async def test_mp4_ftyp_is_a_video_candidate_and_other_formats_are_files(self):
+        quicktime_ftyp = b"\0\0\0\x14ftypqt  \0\0\0\0qt  "
+        data = (
+            # The phone inspects tracks at upload completion. This fixture has only ftyp.
+            ("candidate.mp4", MP4_FTYP, "video"),
+            ("clip.mov", quicktime_ftyp, "file"),
+            ("renamed-mov.mp4", quicktime_ftyp, "file"),
+            ("fake.mp4", b"not mp4", "file"),
+            ("bitmap.bmp", picture("BMP"), "file"),
+            ("renamed-tiff.png", picture("TIFF"), "file"),
+            ("renamed-png.gif", picture("PNG"), "image"),
+        )
+        sources = [self.write(self.docs / name, payload) for name, payload, _ in data]
+        self.assertTrue(await self.stage(*sources))
+        for part, (name, payload, kind) in zip(self.parts(), data, strict=True):
+            with self.subTest(name=name):
+                self.assert_snapshot(part, name, payload, kind)
 
     async def test_one_ordered_batch_deduplicates_references_and_restores_document_name(self):
         gif = self.write(self.images / "动画.gif", picture("GIF", animated=True))
@@ -287,11 +351,16 @@ class OutboundTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((item["type"], item["filename"]), (kind, display))
             self.assertEqual(Path(item["path"]).read_bytes(), path.read_bytes())
 
-    async def test_force_document_keeps_native_animation_and_no_empty_caption(self):
+    async def test_force_document_keeps_native_gif_and_no_empty_caption(self):
         image = self.write(self.images / "image.png", picture("PNG"))
+        video = self.write(self.docs / "candidate.mp4", MP4_FTYP)
         gif = self.write(self.images / "moving.gif", picture("GIF", animated=True))
-        self.assertTrue(await self.stage(image, gif, document=True))
-        self.assertEqual([part["type"] for part in self.parts()], ["file", "native_gif"])
+        still = self.write(self.images / "still.bin", picture("GIF"))
+        self.assertTrue(await self.stage(image, video, gif, still, document=True))
+        parts = ((image, "file"), (video, "file"), (gif, "native_gif"), (still, "native_gif"))
+        for part, (source, kind) in zip(self.parts(), parts, strict=True):
+            with self.subTest(source=source):
+                self.assert_snapshot(part, source.name, source.read_bytes(), kind)
 
     async def test_revoked_ticket_stops_before_any_io_or_commit(self):
         self.service.route.return_value = "regranted"
@@ -304,21 +373,17 @@ class OutboundTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_denied_content_has_safe_hints_and_never_leaks_a_path_or_url(self):
         secret = self.write(self.owner / "cache/documents/owner-private.txt")
-        large = self.write(self.images / "oversize.gif", picture("GIF", animated=True))
-        with large.open("ab") as stream:
-            stream.truncate((5 << 20) + 1)
+        memory = self.write(self.home / "memories/USER.md")
         with patch("gateway.platforms.base.cache_image_from_url") as cache:
-            self.assertTrue(await self.stage(secret, large, urls=["http://example.invalid/secret.png"]))
+            self.assertTrue(await self.stage(secret, memory, urls=["http://example.invalid/secret.png"]))
             cache.assert_not_awaited()
         parts = self.parts()
         self.assertEqual(len(parts), 3)
-        self.assertIn("5 MiB", parts[1]["text"])
+        self.assertIn("HTTPS", parts[2]["text"])
         for item in parts:
-            self.assertEqual(item["type"], "text")
-            self.assertIn("附件未发送", item["text"])
-            self.assertNotIn(str(self.owner), item["text"])
-            self.assertNotIn(secret.name, item["text"])
+            self.assert_safe_notice(item, (secret, memory))
             self.assertNotIn("example.invalid", item["text"])
+            self.assertNotIn("secret.png", item["text"])
         self.assert_empty()
 
     async def test_rejected_batch_and_precommit_cancellation_discard_unowned_files(self):

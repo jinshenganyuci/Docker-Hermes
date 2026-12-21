@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import hashlib
 import os
 from pathlib import Path
@@ -14,29 +14,27 @@ from urllib.parse import urlsplit
 
 from .phone import PhoneError
 from .private_file import prepare_private_file
-from .transport_media import _PROBE, _mime, _name, _size
+from .transport_media import _PROBE, _mp4, _name, _size
 
 _MAX_PARTS = 10
 _ATTEMPT = re.compile("[a-f0-9]{32}")
-_CACHE = ("cache/images", "cache/documents", "cache/screenshots", "cache/audio",
-          "cache/videos", "image_cache", "document_cache", "audio_cache", "video_cache", "workspace")
 
 
 class Unsendable(Exception):
     """Only fixed, user-safe reasons. Never include an exception, path or URL."""
 
 
-def attachment_hint(exc, *, video=False):
+def attachment_hint(exc):
     if isinstance(exc, Unsendable) and exc.args:
         reason = exc.args[0]
     elif isinstance(exc, FileNotFoundError):
         reason = "文件已不存在，请重新生成后发送。"
+    elif isinstance(exc, IsADirectoryError):
+        reason = "请选择可读取的普通文件。"
     elif isinstance(exc, PermissionError):
         reason = "无法读取附件或写入私有缓存，请检查文件权限。"
     elif isinstance(exc, PhoneError) and exc.code == "media_too_large":
-        reason = "文件超出大小限制。图片和普通文件上限 32 MiB，视频上限 128 MiB。"
-    elif video:
-        return "视频未发送。请使用 H.264 编码的 MP4 文件。"
+        reason = "文件长度超过手机端支持的传输范围。"
     elif isinstance(exc, PhoneError) and exc.code == "invalid_media":
         reason = "文件为空或文件名不受支持。"
     else:
@@ -44,90 +42,44 @@ def attachment_hint(exc, *, video=False):
     return "附件未发送。" + reason
 
 
-def _roots(home: Path, owner: bool):
-    roots = tuple(home / item for item in _CACHE)
-    return roots + (Path("/workspace"),) if owner else roots
-
-
-def _open_source(path: Path, home: Path, owner: bool):
-    """Do not let a shared process's /tmp or the other profile caches become a file tool."""
-    for root in _roots(home, owner):
-        if path.is_relative_to(root):
-            break
-    else:
-        # The video converter returns MEDIA:<home>/cache/scratch/x-gif.<id>/<file>.gif.
-        # Do not grant access to arbitrary scratch data, even to other files in that job.
-        root = home / "cache/scratch"
-        if (not owner or path.parent.parent != root or path.suffix.lower() != ".gif"
-                or not re.fullmatch(r"x-gif\.[A-Za-z0-9_-]{6,32}", path.parent.name)):
-            raise Unsendable("文件不在允许发送的目录内，请使用当前智能体的工作区或媒体缓存。")
-    relative = path.relative_to(root)
-    if (not path.is_absolute() or not relative.parts or any(p.startswith(".") for p in relative.parts)
-            or path.resolve(strict=True) != path):
-        raise Unsendable("仅支持允许目录中的普通文件，不能使用隐藏路径或符号链接。")
-    # Pin every component during traversal. A rename to a symlink between
-    # Hermes' path validation and the copy must not open a different tree.
-    dfd = os.open("/", os.O_DIRECTORY | os.O_RDONLY)
-    try:
-        for part in path.parent.parts[1:]:
-            child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=dfd)
-            os.close(dfd)
-            dfd = child
-        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dfd)
-    finally:
-        os.close(dfd)
-    return os.fdopen(fd, "rb")
+@contextmanager
+def _source(path, home, owner):
+    """Use the path supplied by Hermes. Only friend agents share a restricted profile."""
+    path = path.expanduser()
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise Unsendable("请选择可读取的普通文件。")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise Unsendable("请选择可读取的普通文件。")
+        # Resolve the open descriptor on Linux, including symlinked parents.
+        fd = Path(f"/proc/self/fd/{stream.fileno()}")
+        opened = (fd if fd.is_symlink() else path).resolve(strict=True)
+        private = [home / "wechat-native-private"]
+        private.extend(Path(os.environ[key]).resolve() for key in ("WN_DEVICE", "WN_STATE") if os.getenv(key))
+        if any(opened.is_relative_to(root) for root in private):
+            raise Unsendable("微信通道的凭据和内部账本不能作为附件发送。")
+        if not owner:
+            # Friend profiles run under the same UID. A link to another profile's
+            # inode cannot establish ownership of its contents.
+            if not opened.is_relative_to(home) or info.st_nlink > 1:
+                raise Unsendable("无法确认附件属于当前好友。")
+            if opened.relative_to(home).parts[0] in ("memories", "sessions", "auth.json", ".env", "config.yaml"):
+                raise Unsendable("不能把智能体的记忆或配置作为附件发送。")
+        yield stream, info
 
 
 def _type(path: Path, head: bytes, document: bool, image: bool):
-    suffix = path.suffix.lower()
-    if not document and not image and suffix == ".mp4":
-        _mime("video", head)
-        return "video"
-    if head.startswith((b"GIF87a", b"GIF89a")) or suffix == ".gif":
-        if not head.startswith((b"GIF87a", b"GIF89a")):
-            raise Unsendable("文件格式与 GIF 不符。")
+    # Only nominate a presentation. The phone inspects the complete, hashed
+    # original before any action exists and can return it as a plain file.
+    if head.startswith((b"GIF87a", b"GIF89a")):
         return "native_gif"
-    if not document and (image or suffix in (".jpg", ".jpeg", ".png")):
-        if not head.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")):
-            raise Unsendable("图片格式不符，请使用 JPEG 或 PNG。")
-        return "image"
+    if not document:
+        if head.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")):
+            return "image"
+        if not image and path.suffix.lower() == ".mp4" and _mp4(head):
+            return "video"
     return "file"
-
-
-def _check_snapshot(path, kind):
-    if kind in ("file", "video"):
-        return
-    from PIL import Image
-
-    try:
-        with Image.open(path, formats=["GIF"] if kind == "native_gif" else ["JPEG", "PNG"]) as pic:
-            if kind == "native_gif":
-                if max(pic.size) > 1024:
-                    raise Unsendable("GIF 宽或高超过 1024 像素，请缩小尺寸。")
-                if not pic.is_animated:
-                    raise Unsendable("这是单帧 GIF，请使用多帧动图。")
-                pixels = duration = 0
-                for i in range(241):
-                    try:
-                        pic.seek(i)
-                    except EOFError:
-                        break
-                    if i == 240:
-                        raise Unsendable("GIF 超过 240 帧，请降低帧率或缩短片段。")
-                    pixels += pic.width * pic.height
-                    duration += pic.info.get("duration", 0)
-                    if pixels > 16_000_000:
-                        raise Unsendable("GIF 解码总像素超过 1600 万，请缩小尺寸或降低帧率。")
-                    if duration > 60000:
-                        raise Unsendable("GIF 单次播放超过 60 秒，请缩短片段。")
-                    pic.load()
-            else:
-                if pic.width * pic.height > 12_000_000:
-                    raise Unsendable("图片超过 1200 万像素，请缩小尺寸。")
-                pic.verify()
-    except (Image.DecompressionBombError, SyntaxError, EOFError, OSError, ValueError) as exc:
-        raise Unsendable("GIF 格式错误或数据损坏。" if kind == "native_gif" else "图片格式错误或数据损坏。") from exc
 
 
 def _copy(source, target, info):
@@ -175,20 +127,10 @@ class Spool:
 
     def snapshot(self, path, home, owner, *, filename=None, document=False, image=False):
         name = _name(filename or path.name)
-        with _open_source(path, home, owner) as source:
-            info = os.fstat(source.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or info.st_uid != os.geteuid() or info.st_mode & 0o022):
-                raise Unsendable("文件权限或属主不安全，或文件为硬链接或非普通文件。")
-            # A display name supplied by the gateway cannot disguise a scratch file.
-            kind = _type(path if path.suffix.lower() == ".gif" else Path(name), source.read(_PROBE), document, image)
+        with _source(path, home, owner) as (source, info):
+            kind = _type(Path(name), source.read(_PROBE), document, image)
             source.seek(0)
-            try:
-                _size(kind, info.st_size)
-            except PhoneError as exc:
-                if kind == "native_gif" and exc.code == "media_too_large":
-                    raise Unsendable(f"GIF 大小为 {info.st_size / (1 << 20):.2f} MiB，超过 5 MiB 上限，请压缩后重试。") from exc
-                raise
+            _size(kind, info.st_size)
             self.root.mkdir(mode=0o700, exist_ok=True)
             aux = self.root.stat()
             if (aux.st_mode & 0o077 or aux.st_uid != os.geteuid()
@@ -198,7 +140,6 @@ class Spool:
             target.parent.mkdir(mode=0o700)
             try:
                 digest = _copy(source, target, info)
-                _check_snapshot(target, kind)
                 for directory in (target.parent, self.root):
                     fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
                     try:
@@ -269,14 +210,14 @@ async def stage_response(service, ticket, event, extracted, content, *, quote=Fa
                     if urlsplit(ref).scheme != "https":
                         raise Unsendable("远程图片只支持 HTTPS 地址。")
                     ext = Path(urlsplit(ref).path).suffix.lower()
-                    ref = await cache_image_from_url(ref, ext if ext in (".jpeg", ".jpg", ".png", ".gif") else ".jpg", 0)
+                    ref = await cache_image_from_url(ref, ext if re.fullmatch(r"\.[a-z0-9]+", ext) else ".jpg", 0)
                 item = await _snapshot(service.spool, Path(ref), home, ticket.owner,
                                        filename=display.get(ref), image=remote,
                                        document=as_document)
                 parts.append(item)
                 staged.append(Path(item["path"]))
             except Exception as exc:
-                hint = attachment_hint(exc, video=not as_document and Path(ref).suffix.lower() == ".mp4")
+                hint = attachment_hint(exc)
                 parts.append(dict(type="text", text=hint))
         # Once the worker thread owns the batch, cancellation must never delete
         # bytes that may already be referenced by a committed SQLite transaction.

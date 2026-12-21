@@ -160,7 +160,7 @@ class MediaTest(unittest.TestCase):
         with self.assertRaises(PhoneError):
             self.phone.upload_media(linked, "file", DOC)
         with self.source.open("wb") as f:
-            f.truncate((32 << 20) + 1)
+            f.truncate(1 << 31)
         with self.assertRaises(PhoneError) as err:
             self.phone.upload_media(self.source, "file", DOC)
         self.assertEqual(err.exception.code, "media_too_large")
@@ -254,17 +254,61 @@ class MediaTest(unittest.TestCase):
         self.assertEqual(self.phone.upload_media(self.source, "video", name), expected)
         self.assertEqual(json.loads(calls[2].kwargs["body"])["mime_type"], "video/mp4")
         self.assertEqual(calls[3].kwargs["body"], MP4_FTYP)
-        _size("video", 128 << 20)
-        self.wire()
-        with self.source.open("wb") as source:
-            source.truncate((128 << 20) + 1)
-        with self.assertRaises(PhoneError) as err:
-            self.phone.upload_media(self.source, "video", name)
-        self.assertEqual(err.exception.code, "media_too_large")
-        self.conn.request.assert_not_called()
+        for kind in ("native_gif", "image", "file", "video"):
+            _size(kind, (1 << 31) - 1)
+            with self.assertRaises(PhoneError):
+                _size(kind, 1 << 31)
+        self.wire(*capabilities("video", "send", limit=1 << 30))
+        self.assertEqual(self.phone.require_capability("video", "send")["max_bytes"], 1 << 30)
+
+    def test_explicit_decline_before_allocation_can_negotiate_file(self):
+        data = b"GIF89a"
+        self.source.write_bytes(data)
+        error = Reply({}, 422)
+        error.headers["X-Error-Code"] = "invalid_media"
+        ids = []
+        calls = self.wire(error, Reply(CREATE, 201), offset(len(data)), Reply(reference(data)))
+        self.assertEqual(self.phone.upload_media(self.source, "native_gif", DOC, checkpoint=ids.append)["type"], "file")
+        self.assertEqual(ids, [UPLOAD])
+        self.assertEqual([json.loads(call.kwargs["body"])["kind"] for call in calls[:2]], ["native_gif", "file"])
+        for refused in (Reply({}, 422), Reply({}, 403), TimeoutError()):
+            calls = self.wire(refused)
+            with self.assertRaises(PhoneError):
+                self.phone.upload_media(self.source, "native_gif", DOC)
+            self.assertEqual(len(calls), 1)
+
+    def test_native_candidate_can_complete_as_same_original_file_only(self):
+        for kind, data in (("image", b"\xff\xd8\xff"), ("native_gif", b"GIF89a"), ("video", MP4_FTYP)):
+            name = "附件 01.mp4"
+            self.source.write_bytes(data)
+            plain = reference(data, name=name)
+            calls = self.wire(*capabilities(kind, "send"), Reply(CREATE, 201), offset(len(data)), Reply(plain))
+            result = self.phone.upload_media(self.source, kind, name)
+            self.assertEqual(result, dict(type="file", media_id=MEDIA, sha256=digest(data)))
+            self.assertEqual([c.args[0] for c in calls if c.args[0] != "GET"], ["POST", "PATCH", "POST"])
+            self.assertEqual(json.loads(calls[-3].kwargs["body"])["kind"], kind)
+            calls = self.wire(offset(len(data), 200), Reply(plain))
+            self.assertEqual(self.phone.upload_media(self.source, kind, name, upload_id=UPLOAD), result)
+            self.assertEqual([c.args[0] for c in calls], ["HEAD", "POST"])
+            for delta in (dict(filename="changed"), dict(sha256="0" * 64), dict(bytes=1),
+                          dict(mime_type="application/pdf"), dict(kind="file", media_id="m_" + "2" * 32),
+                          dict(binding=OTHER), dict(kind="voice")):
+                with self.subTest(kind=kind, delta=delta):
+                    calls = self.wire(offset(len(data), 200), Reply({**plain, **delta}))
+                    with self.assertRaises(PhoneError):
+                        self.phone.upload_media(self.source, kind, name, upload_id=UPLOAD)
+                    self.assertEqual(len(calls), 2)
+
+    def test_network_or_bad_digest_never_triggers_a_second_upload(self):
+        self.source.write_bytes(MP4_FTYP)
+        for error in (TimeoutError(), Reply({}, 403), Reply({}, 409), Reply({}, 422)):
+            calls = self.wire(*capabilities("video", "send"), Reply(CREATE, 201), offset(len(MP4_FTYP)), error)
+            with self.assertRaises(PhoneError):
+                self.phone.upload_media(self.source, "video")
+            self.assertEqual([c.args[0] for c in calls], ["GET", "GET", "POST", "PATCH", "POST"])
 
     def test_voice_bytes_and_truncated_video_are_rejected(self):
-        for payload, kind in ((b"RIFFwave-file", "voice"), (MP4_FTYP[:-1], "video"),
+        for payload, kind in ((b"RIFFwave-file", "voice"), (MP4_FTYP[:12], "video"),
                               (b"\x00\x00\x00\x10ftypqt  isom", "video")):
             self.source.write_bytes(payload)
             with self.subTest(kind=kind), self.assertRaises(PhoneError):
@@ -281,11 +325,10 @@ class MediaTest(unittest.TestCase):
 
     def test_video_honours_directional_limits_before_transferring_any_bytes(self):
         self.source.write_bytes(MP4_FTYP)
-        calls = self.wire(*capabilities("video", "send", limit=5))
-        with self.assertRaises(PhoneError) as err:
-            self.phone.upload_media(self.source, "video")
-        self.assertEqual(err.exception.code, "media_too_large")
-        self.assertEqual([c.args[0] for c in calls], ["GET", "GET"])
+        calls = self.wire(*capabilities("video", "send", limit=5), Reply(CREATE, 201), offset(len(MP4_FTYP)),
+                          Reply(reference(MP4_FTYP, name=self.source.name)))
+        self.assertEqual(self.phone.upload_media(self.source, "video")["type"], "file")
+        self.assertEqual(json.loads(calls[2].kwargs["body"])["kind"], "file")
         event = {**EVENT, "data": {**EVENT["data"], "kind": "video"}}
         calls = self.wire(*capabilities("video", "receive", limit=5),
                           pickup(MP4_FTYP, kind="video", mime_type="video/mp4"))
@@ -302,7 +345,7 @@ class MediaTest(unittest.TestCase):
         self.conn.request.assert_not_called()
         for change in ({"event_id": "other"}, {"binding": OTHER}, {"quality": "thumbnail"},
                        {"kind": "image"}, {"media_id": "../file"}, {"filename": "../../a"},
-                       {"bytes": True}, {"bytes": 1 << 30}, {"sha256": "not a digest"}):
+                       {"bytes": True}, {"bytes": 1 << 31}, {"sha256": "not a digest"}):
             calls = self.wire(pickup(b"test", **change))
             with self.assertRaises(PhoneError):
                 self.phone.fetch_media(EVENT, self.home)

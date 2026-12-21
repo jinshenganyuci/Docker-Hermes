@@ -310,6 +310,25 @@ class PumpTests(unittest.TestCase):
         self.assertEqual(self.pump.db.execute("SELECT count(*) FROM wn_media").fetchone()[0], 0)
         self.assertEqual(self.pump.db.execute("SELECT state FROM wn_inbox").fetchone()[0], "sent")
 
+    def test_fallback_has_one_action_and_unknown_only_looks_up_that_key(self):
+        item = self.attachment("video", "portrait.mp4")
+        self.phone.upload_media = Mock(return_value=dict(type="file", media_id="m_" + "a"*32, sha256=item["sha256"]))
+        self.phone.outcome = "unknown"
+        self.stage_batch(item)
+        self.pump.step()
+        self.upload_done()
+        self.pump.step()
+        key, request = self.phone.posts[0]
+        self.assertEqual(request["content"], self.phone.upload_media.return_value)
+        self.pump.close()
+        self.open()
+        self.due()
+        self.phone.outcome = "sent"
+        self.pump.step()
+        self.phone.upload_media.assert_called_once()
+        self.assertEqual(self.phone.lookups, [key])
+        self.assertEqual(len(self.phone.posts), 1)
+
     def test_resume_only_upload_after_restart_never_repost_after_ambiguous_action(self):
         attempts = []
         def transfer(*args, **kw):
