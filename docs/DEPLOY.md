@@ -4,7 +4,7 @@
 
 ## 可选的 WeChat Native
 
-微信功能已在构建阶段装入镜像。已有基础 Compose 的用户在备份后执行 `docker compose pull hermes && docker compose up -d hermes` 即可获取新版。微信默认关闭，首次启用前请查看[配对和权限说明](../extensions/wechat-native/README.md)。旧版外挂用户须保留设备和账本，先按同一文档迁移挂载。
+微信功能已在构建阶段装入镜像。已有基础 Compose 的用户在备份后执行 `docker compose pull hermes && docker compose up -d hermes` 即可获取新版。微信默认关闭，首次启用前请查看[配对和权限说明](https://github.com/jinshenganyuci/WeChat-Native/blob/main/extensions/wechat-native/README.md)。旧版外挂用户须保留设备和账本，先按同一文档迁移挂载。
 
 ## 全新安装
 

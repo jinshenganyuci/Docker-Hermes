@@ -10,7 +10,7 @@ from ci import candidate, propose, resolve, bundle
 
 class PolicyTests(unittest.TestCase):
     def test_versions(self):
-        self.assertEqual(resolve.stable({"tag_name":"v1.0.4"}),"v1.0.4")
+        self.assertEqual(resolve.stable({"tag_name":"v99.42.7"}),"v99.42.7")
         for release in ({"tag_name":"v2.0.0","prerelease":True},{"tag_name":"v1.0.5","draft":True},
                         {"tag_name":"v1.2.3\nkey=evil"},{"tag_name":"v1.0.5-rc1"}):
             with self.assertRaises(ValueError):
@@ -32,16 +32,16 @@ class PolicyTests(unittest.TestCase):
         def child(arch, rev="test", wechat="builtin-v1"):
             return json.dumps({"os":"linux","architecture":arch,"config":{"Labels":{
                 "org.opencontainers.image.base.digest":digest, "org.opencontainers.image.revision":rev,
-                "org.opencontainers.image.version":"v1.0.4-full-r3","local.hermes.tiers":"all-v3",
+                "org.opencontainers.image.version":"v99.42.7-full-r3","local.hermes.tiers":"all-v3",
                 "local.hermes.wechat-native":wechat}}}).encode()
-        pr={"head":{"repo":{"full_name":"Owner/Example"},"ref":"repair/v1.0.4-"+digest[7:23]+"-314-2"}}
+        pr={"head":{"repo":{"full_name":"Owner/Example"},"ref":"repair/v99.42.7-"+digest[7:23]+"-314-2"}}
         for arm,prs,want in ((child("arm64"),None,"false"),(child("arm64","old"),[],"true"),
                              (child("arm64",wechat=""),[],"true"),
                              (child("amd64"),[],"true"),(child("arm64","old"),[pr],"false")):
             with TemporaryDirectory() as tmp:
                 f=Path(tmp)/"result"
                 with patch.dict(os.environ, {"GITHUB_OUTPUT":str(f)}), patch.object(resolve,"call",
-                    side_effect=[b'{"tag_name":"v1.0.4"}',raw,raw,raw,child("amd64"),arm,json.dumps(prs).encode()]),patch("builtins.print",wraps=print):
+                    side_effect=[b'{"tag_name":"v99.42.7"}',raw,raw,raw,child("amd64"),arm,json.dumps(prs).encode()]),patch("builtins.print",wraps=print):
                     resolve.main()
                 self.assertIn("build="+want, f.read_text().splitlines())
 
@@ -76,7 +76,7 @@ class PolicyTests(unittest.TestCase):
     def test_draft_only(self):
         with TemporaryDirectory() as tmp,patch.dict(os.environ, {"GITHUB_REF":"refs/heads/main","GITHUB_SHA":"abc",
             "GITHUB_SERVER_URL":"https://github.com","GITHUB_REPOSITORY":"owner/example","GITHUB_RUN_ID":"123",
-            "GITHUB_REPOSITORY_OWNER":"owner","DESKTOP":"test","REPAIR_KEY":"v1.0.4-"+"a"*16}):
+            "GITHUB_REPOSITORY_OWNER":"owner","DESKTOP":"test","REPAIR_KEY":"v99.42.7-"+"a"*16}):
             cwd=os.getcwd()
             try:
                 os.chdir(tmp)

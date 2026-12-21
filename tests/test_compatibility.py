@@ -1,0 +1,146 @@
+"""Check separation of the repair path and the WeChat integration suites."""
+from contextlib import redirect_stdout
+import hashlib
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import re
+import unittest
+from unittest.mock import call, patch
+
+from ci import resolve
+from ci.check_integration import verify
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / '.github/workflows'
+
+
+class CompatibilityTests(unittest.TestCase):
+    def test_review_still_has_exactly_one_test_job(self):
+        text = (WORKFLOWS / 'review.yml').read_text().split('\njobs:\n', 1)[1]
+        self.assertEqual(re.findall(r'^  ([\w-]+):', text, re.M), ['test'])
+        self.assertIn('run: bash ci/preflight.sh', text)
+
+    def test_repair_reads_only_speed_probe_diagnostics(self):
+        main = (WORKFLOWS / 'desktop.yml').read_text()
+        repair = main.split('\n  suggest:\n', 1)[1].split('\n  compatibility:\n', 1)[0]
+        self.assertIn('needs: [resolve, probe]', repair)
+        self.assertIn("needs.probe.outputs.repair == 'true'", repair)
+        self.assertIn('name: failure-probe', repair)
+        self.assertNotIn('wechat', repair.lower())
+        self.assertNotIn('tiers-check.log', (ROOT / 'ci/build.sh').read_text())
+        for name in ('compat.sh', 'check-ui.sh', 'check_wechat.py', 'check_integration.py', 'wechat-source.sh'):
+            data = (ROOT / 'ci' / name).read_text()
+            self.assertNotIn('repairable=true', data)
+            self.assertNotIn('tiers-check.log', data)
+        self.assertIn('repairable=true', (ROOT / 'ci/preflight.sh').read_text())
+
+    def test_independent_components_and_promotion_gate(self):
+        main = (WORKFLOWS / 'desktop.yml').read_text()
+        components = (WORKFLOWS / 'compatibility.yml').read_text()
+        section = main.split('\n  compatibility:\n')[1].split('\n  build:\n')[0]
+        self.assertIn('needs: resolve', section)
+        self.assertNotIn('needs.probe', section)
+        self.assertIn('desktop: ${{ needs.resolve.outputs.desktop }}', section)
+        self.assertIn('fail-fast: false', components)
+        self.assertIn('gate: [wechat-runtime, wechat-ui, wechat-cron, image-dependencies]', components)
+        self.assertNotIn('secrets.', components)
+        for job in ('verify', 'merge', 'stage'):
+            block = main.split('\n  ' + job + ':\n')[1].split('\n    steps:')[0]
+            self.assertIn("needs.compatibility.result == 'success'", block)
+            self.assertIn("needs.build.result == 'success'", block)
+
+    def test_rejects_partial_runs_and_unexpected_skips(self):
+        log = 'Ran 349 tests in 1.3s\n\nOK\nPASS: real gateway, native project filing, slow-turn progress and profile boundaries\n'
+        verify('ci:amd64', log)
+        for broken in (log.replace('349', '0'), log.replace('349', '348'), log.replace('OK', 'OK (skipped=1)'),
+                       log.replace('PASS:', 'FAIL:'), log.replace('native project filing', 'unknown'),
+                       log.replace('slow-turn progress', 'unknown'), log + log):
+            with self.assertRaises(ValueError):
+                verify('ci:amd64', broken)
+        for broken in ("test_save_paused (fixture) ... skipped 'no endpoint'\n" + log,
+                       log.replace('OK', 'OK (skipped=2)'), 'FAILED\n' + log,
+                       log + 'PASS: real gateway, duplicated\n'):
+            with self.assertRaises(ValueError):
+                verify('ci:amd64', broken)
+
+    def test_six_pristine_runtime_backups_and_two_disjoint_gates(self):
+        docker = (ROOT / 'Dockerfile').read_text()
+        script = (ROOT / 'ci/compat.sh').read_text()
+        cron = {'cron/jobs.py', 'cron/job_definition.py', 'cron/scheduler_delivery.py',
+                'hermes_cli/web_server_cron.py'}
+        projects = {'gateway/session_recovery.py', 'tui_gateway/methods_projects.py'}
+        files = docker.split('cp --parents ', 1)[1].split(' /opt/wn-upstream/', 1)[0]
+        self.assertCountEqual(files.replace(chr(92), '').split(), cron | projects)
+        for gate, group, paths in [('wechat-cron', 'cron', cron), ('wechat-runtime', 'projects', projects)]:
+            block = script.split('    ' + gate + ')', 1)[1].split(';;', 1)[0]
+            self.assertIn('group=' + group, block)
+            self.assertCountEqual(block.split('paths=(')[1].split(')')[0].split(), paths)
+        self.assertIn('cron_patch.py /opt/hermes /output --only', script)
+        self.assertNotIn('--only', docker)
+        self.assertIn('COPY --from=wechat /output/runtime/ /opt/hermes/', docker)
+
+    def test_all_jobs_follow_the_single_resolved_desktop(self):
+        shared = (WORKFLOWS / 'compatibility.yml').read_text()
+        self.assertIn('DESKTOP: ${{ inputs.desktop }}', shared)
+        self.assertIn('IMAGE: ${{ inputs.desktop }}', shared)
+        self.assertNotIn('matrix.image', shared)
+        self.assertNotRegex(shared, r'@sha256:|:v\d+\.\d+\.\d+|:latest-desktop|:desktop|docker-hermes-\d+')
+        self.assertNotIn('strategy:', shared.split('\n  check:\n', 1)[1])
+        for name in ('desktop.yml', 'wechat-native.yml'):
+            workflow = (WORKFLOWS / name).read_text()
+            self.assertEqual(workflow.count('python3 ci/resolve.py'), 1)
+            self.assertIn('desktop: ${{ needs.resolve.outputs.desktop }}', workflow)
+            self.assertGreaterEqual(workflow.count('DESKTOP: ${{ needs.resolve.outputs.desktop }}'), 2)
+        self.assertIn('releases/latest', (ROOT / 'ci/resolve.py').read_text())
+
+    def test_manual_build_follows_desktop_but_ci_supplies_the_digest(self):
+        dockerfile = (ROOT / 'Dockerfile').read_text()
+        self.assertEqual(re.findall(r'^ARG DESKTOP=(.*)$', dockerfile, re.M),
+                         ['docker.io/nousresearch/hermes-agent:latest-desktop'])
+        self.assertIn('docker build --pull ', (ROOT / 'README.md').read_text())
+        for script in ('build.sh', 'compat.sh'):
+            self.assertIn('--build-arg "DESKTOP=$DESKTOP"', (ROOT / 'ci' / script).read_text())
+        for workflow in ('desktop.yml', 'wechat-native.yml', 'compatibility.yml'):
+            self.assertNotRegex((WORKFLOWS / workflow).read_text(),
+                                r'hermes-agent:|docker-hermes-\d+|@sha256:[0-9a-f]{64}')
+
+    def test_new_release_and_retagging_invalidate_a_previous_review(self):
+        def resolve_once(tag, generation, expected=''):
+            env = {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_SHA': 'a' * 40,
+                   'GITHUB_REPOSITORY': 'owner/example'}
+            if expected:
+                env.update(EXPECTED_SHA=env['GITHUB_SHA'], EXPECTED_DESKTOP=expected)
+            index = {'manifests': [
+                {'platform': {'os': 'linux', 'architecture': arch}, 'digest': 'sha256:' + ch * 64}
+                for arch, ch in [('amd64', generation), ('arm64', 'b')]]}
+            raw = json.dumps(index).encode()
+            image = 'docker.io/nousresearch/hermes-agent:' + tag + '-desktop'
+            replies = [json.dumps({'tag_name': tag}).encode(), raw]
+            output = StringIO()
+            with patch.dict(os.environ, env, clear=True), redirect_stdout(output), \
+                    patch.object(resolve, 'call', side_effect=replies) as api:
+                resolve.main()
+            self.assertEqual(api.call_args_list, [
+                call('gh', 'api', 'repos/NousResearch/hermes-agent/releases/latest'),
+                call('docker', 'buildx', 'imagetools', 'inspect', '--raw', image)])
+            data = dict(line.split('=', 1) for line in output.getvalue().splitlines())
+            self.assertEqual(data['version'], tag)
+            self.assertEqual(data['desktop'], image + '@sha256:' + hashlib.sha256(raw).hexdigest())
+            return data['desktop']
+
+        first = resolve_once('v99.42.7', 'a')
+        self.assertEqual(resolve_once('v99.42.7', 'a', first), first)
+        for tag, generation in [('v99.42.8', 'a'), ('v99.42.7', 'c')]:
+            with self.subTest(tag=tag, generation=generation):
+                self.assertNotEqual(resolve_once(tag, generation), first)
+                with self.assertRaisesRegex(SystemExit, 'target or upstream changed'):
+                    resolve_once(tag, generation, first)
+
+    def test_media_probe_leaves_the_streamed_smoke_script_intact(self):
+        smoke = (ROOT / 'smoke.sh').read_text()
+        commands = [row.split() for row in smoke.splitlines() if row.startswith('ffmpeg ')]
+        self.assertTrue(commands)
+        self.assertTrue(all('-nostdin' in cmd for cmd in commands))
+        self.assertRegex(smoke, r"(?m)^ffprobe .*grep -Fx 'codec_name=opus'$")

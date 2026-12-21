@@ -64,12 +64,40 @@ def stable(j):
     return j["tag_name"]
 
 
+def debian_release(marker, digest, event):
+    """Limit the external handoff to the marked commit and its tested base.
+
+    This never selects a base. The latest stable release is resolved first.
+    A later scheduled upstream update follows the normal release workflow.
+    """
+    if not marker:
+        return False
+    if not re.fullmatch(r'sha256:[a-f0-9]{64}', marker):
+        raise ValueError('Invalid Debian-AMD64 trailer')
+    if marker != digest and event != 'schedule':
+        raise SystemExit('The upstream Desktop changed. Revalidate before handoff.')
+    return marker == digest
+
+
+def published_entries(raw, debian):
+    doc = json.loads(raw)
+    if debian:
+        if not doc.get('layers') or 'manifests' in doc:
+            raise ValueError('Expected one platform manifest for the Debian handoff')
+        # verify_images checks the actual OS, architecture, source and base labels.
+        return {'amd64': 'sha256:' + hashlib.sha256(raw).hexdigest()}
+    if len(doc['manifests']) != 2:
+        raise ValueError('Unexpected number of platforms')
+    return targets(doc)
+
+
 def main():
     version = stable(json.loads(call("gh", "api", "repos/NousResearch/hermes-agent/releases/latest")))
     desktop = "docker.io/nousresearch/hermes-agent:" + version + "-desktop"
     raw = call("docker", "buildx", "imagetools", "inspect", "--raw", desktop)
     digest = "sha256:" + hashlib.sha256(raw).hexdigest()
     targets(json.loads(raw))
+    debian = debian_release(os.environ.get('DEBIAN_AMD64', ''), digest, os.environ.get('GITHUB_EVENT_NAME'))
     expected = os.environ.get("EXPECTED_SHA", ""), os.environ.get("EXPECTED_DESKTOP", "")
     if any(expected) and expected != (os.environ["GITHUB_SHA"], desktop+"@"+digest):
         raise SystemExit("Dispatch target or upstream changed. Start a fresh run.")
@@ -84,9 +112,9 @@ def main():
         # Both published tags must still identify the same tested release and commit.
         try:
             manifests = [call("docker","buildx","imagetools","inspect","--raw",image+":"+t) for t in ("latest", tag)]
-            top = json.loads(manifests[0])
-            if manifests[0] == manifests[1] and len(top['manifests']) == 2:
-                verify_images(image, targets(top), tag, os.environ["GITHUB_SHA"], digest)
+            if manifests[0] == manifests[1]:
+                entries = published_entries(manifests[0], debian)
+                verify_images(image, entries, tag, os.environ["GITHUB_SHA"], digest)
                 build = False
         except (subprocess.SubprocessError, KeyError, ValueError):
             pass
@@ -97,7 +125,8 @@ def main():
                 print("An open repair PR already tracks this exact desktop digest.")
                 build = False
     values = dict(version=version, desktop=desktop+"@"+digest, digest=digest, image=image,
-                  tag=tag, key=key, build=str(build).lower())
+                  tag=tag, key=key, build=str(build).lower(), debian_amd64=str(debian).lower(),
+                  comparison='amd64-recheck' if debian else 'arm64')
     for k,v in values.items():
         print(k+"="+v)
     if os.environ.get("GITHUB_OUTPUT"):

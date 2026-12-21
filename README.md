@@ -2,7 +2,9 @@
 
 [![Desktop builds](https://github.com/jinshenganyuci/Docker-Hermes/actions/workflows/desktop.yml/badge.svg)](https://github.com/jinshenganyuci/Docker-Hermes/actions/workflows/desktop.yml)
 
-以 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) 的稳定版 Desktop 为基础，构建独立维护的 **full-r3** 全能镜像。单容器保留官方 Gateway、Webapp、定时调度与虚拟桌面入口，提供 `linux/amd64` 和 `linux/arm64` 两个版本。本项目与上游官方发行版独立。
+以 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) 的稳定版 Desktop 为基础，构建独立维护的 **full-r3** 全能镜像。单容器保留官方 Gateway、Webapp、定时调度与虚拟桌面入口。本项目与上游官方发行版独立。
+
+> 微信分层升级这次由 Debian 仅发布 `linux/amd64`。对应的 `latest`、版本和提交标签都只含 amd64。使用其他架构时请保留原镜像摘要，拉取前先检查目标标签的平台。
 
 ## 首次使用
 
@@ -29,7 +31,9 @@ docker compose pull hermes && docker compose up -d hermes
 docker compose exec -T hermes cat /opt/hermes/.wechat-native-builtin  # 应输出 1
 ```
 
-微信默认关闭。主档案打开「连接 → 消息平台 → WeChat Native」可查看[首次配对说明](extensions/wechat-native/README.md)。首次使用需要兼容的手机端、配对文件和明确授权，主动发送与例行任务投递还需独立的投递密钥。官方 Weixin 和原有定时任务可继续使用。旧版外挂用户请按文档保留设备与账本，移除旧的程序挂载后再升级。
+微信默认关闭。主档案打开「连接 → 消息平台 → WeChat Native」可查看[首次配对说明](https://github.com/jinshenganyuci/WeChat-Native/blob/main/extensions/wechat-native/README.md)。首次使用需要兼容的手机端、配对文件和明确授权，主动发送与例行任务投递还需独立的投递密钥。官方 Weixin 和原有定时任务可继续使用。旧版外挂用户请按文档保留设备与账本，移除旧的程序挂载后再升级。
+
+会话可以自动归入微信项目。聊天过程提示由原有管理页控制，单聊的原生“正在输入”需要手机端 Hook 和守护进程均支持 0.9.0。升级容器不会更新手机端。
 
 ## 功能
 
@@ -141,10 +145,10 @@ curl -sS -o /dev/null -w '\n匿名会话 HTTP %{http_code}\n' http://127.0.0.1:9
 
 ## 构建和检查
 
-默认基底固定在与当前速度补丁校验值匹配的 v1.0.8 Desktop。Actions 会自动解析最新稳定发行版，要求同名 desktop 清单包含两个 Linux 架构。一次工作流中的各项检查使用相同的上游摘要。手工构建可以用 `--build-arg DESKTOP=...` 提供完整的版本与摘要。
+手工构建默认使用官方 `latest-desktop`，请用 `--pull` 刷新标签。自动回归和发布每轮只解析一次上游最新稳定版，再按该版本的 Desktop 标签和不可变摘要构建。任一步骤找不到镜像、校验失败或发现补丁不兼容，均停止推进。
 
 ```bash
-docker build --progress=plain -t hermes-full:local .
+docker build --pull --progress=plain -t hermes-full:local .
 python3 -B -m unittest discover -s tests -v
 docker run --rm --network none --user hermes --tmpfs /opt/data:uid=10000,gid=10000 \
   -e TEST_IN_RAM=1 --entrypoint python -i hermes-full:local -Bu - < image/test_tiers.py
@@ -164,10 +168,16 @@ docker run --rm --network none --user hermes --tmpfs /opt/data:uid=10000,gid=100
 
 手动运行时将 `expected_sha` 和 `expected_desktop` 留空。它们用于自动交接，若提供则必须与当前提交和解析到的完整上游引用同时匹配。
 
+### Debian 单架构发布
+
+当发布提交在末尾注明 `Debian-AMD64: sha256:<已验证的官方 Desktop 摘要>` 时，工作流仍然先解析上游最新稳定版。推送或手工运行时，若摘要变化就停止。匹配时在两台独立 amd64 运行器分别构建，比较三份补丁文件并执行原有独立审核。Actions 不上传镜像。确认相同提交、上游、锁文件和补丁摘要已通过所有检查后，由 Debian 上传本地验收的 amd64 镜像，回拉验证通过后再更新版本标签和 `latest`。
+
+定时检查会核对已发布的单架构镜像。后续上游摘要变化或后续提交没有该标记时，继续使用常规双架构流程。
+
 ### 自动修复的范围
 
 1. 只有断网预检识别到速度补丁不兼容时才提议修复。AI 收到四份上游文件的速度相关片段、参考补丁、自检用例及筛选过的诊断，返回局部文本替换。它不能修改测试、Dockerfile、工作流或微信代码。下载、依赖安装、完整构建、微信或其他测试失败会阻断后续写入。
-2. 在原生 Linux amd64 和 arm64 上分别重新生成补丁前后的哈希，运行离线预检、完整镜像构建、216 次模拟 HTTP 请求、冒烟测试和内置 WeChat Native 的发现、Gateway 与模拟投递。另跑两个固定版本的微信兼容测试。两架构必须交付完全相同的补丁和两份哈希清单。
+2. 常规流程在原生 Linux amd64 和 arm64 上分别重新生成补丁前后的哈希，运行离线预检、完整镜像构建、216 次模拟 HTTP 请求、冒烟测试和内置 WeChat Native 的发现、Gateway 与模拟投递。微信运行时、前端、定时任务、镜像依赖和 Compose 覆盖安装都使用本轮解析的同一份官方 Desktop 摘要。两个运行器必须交付完全相同的补丁和两份哈希清单。
 3. 仅修复路径会创建同仓 `repair/...` 草稿 PR。通过 `workflow_dispatch` 在该提交显式启动只读检查并等待指定运行通过，避免依赖机器人发出的普通 PR 事件。独立的第二次 AI 请求重新审阅补丁和上游源码。只有明确批准本次候选 SHA-256、问题列表为空才可继续。常规发版同样必须通过 AI 审核。
 4. 只允许本次生成的机器人 PR 自动转正、合并。合并任务重新核对分支、父提交、文件树、三份文件内容、审核摘要和 GitHub 检查。人工 PR 不会被自动合并。GitHub 合并接口只锁定 PR head，合并前复查 main，合并后核对两个父提交、文件树和 main 指针。并发变化可能已生成合并提交，此时停止发版。
 5. 机器人合并后显式派发新的 `release`，锁定合并 SHA 和原上游摘要。它必须重新通过测试和独立审核，且不能递归发起修复。发布任务仅上传已验证的镜像，拉回核对后才合成版本、提交和 `latest` 标签，并校验三个清单及两个平台。父流程成功派发不代表子流程已完成，子流程链接见 Actions 摘要。
@@ -176,7 +186,7 @@ docker run --rm --network none --user hermes --tmpfs /opt/data:uid=10000,gid=100
 
 Sub2API 未配置、超时、非 200、截断、拒绝、结果不明确、摘要不符或检查未通过时均不放行，不自动降级或忽略错误。已生成的 PR 留作排查。先在 Actions 找到首个失败任务，确认原因并解决后再发起一次新的运行。同一摘要存在失败草稿时，检查差异后关闭过期草稿再重新运行。避免只重跑后半段任务。合并后构建失败时保留已合并的代码，重新验证成功前不会提升正式标签。
 
-仓库中 Dockerfile 的默认基底只供手工构建参考。自动修复不会更新它，使用后续版本手工构建时要传入对应运行记录中的 `--build-arg DESKTOP=...`。
+如需手工复现某次通过检查的构建，可用 `--build-arg DESKTOP=...` 指定那一轮完整的官方镜像引用。微信插件始终按锁文件选择源码，上游 Hermes 更新不会自动改变插件提交。
 
 ### 仓库管理员设置
 
@@ -196,3 +206,30 @@ Sub2API 未配置、超时、非 200、截断、拒绝、结果不明确、摘�
 镜像包含上游项目、第三方程序及其各自的许可。补丁引用的 Hermes Agent 源码遵循上游许可证，详见 [上游仓库](https://github.com/NousResearch/hermes-agent)。本仓库不分发用户的配置、会话或模型密钥。
 
 上游许可证与 OAuth 注意事项见 [LICENSE.upstream](LICENSE.upstream)。如需 Google OAuth，请注册并配置自己的客户端，不得复用上游的客户端身份。
+
+## 微信源码与构建
+
+微信插件只在 [WeChat-Native](https://github.com/jinshenganyuci/WeChat-Native) 维护。镜像构建时按 [wechat-native.lock.json](wechat-native.lock.json) 中的完整提交号匿名下载，验证插件目录的 Git tree、含路径和执行权限的 SHA-256 清单、插件版本和协议版本。运行时不下载微信代码，也不需要 GitHub 凭据。镜像内的 `/opt/hermes/wechat-native.lock.json` 可用于核对来源。不要在这里复制、提交或修改插件目录。
+
+微信升级由维护者在对话中明确要求后再手动发起。微信仓库推送、Hermes 官方更新和定时构建均不更新插件锁，也不跟随微信分支头。自动兼容检查继续使用已验收的提交。
+
+更新时先在源码仓库通过测试并确认提交可公开读取。在本仓库运行 `python3 -I -B ci/fetch_wechat_native.py --update <完整的40位提交号>`，核对锁文件差异，再执行兼容检查。回退时恢复上次通过验证的锁文件，重新构建镜像。已有容器回退应使用上一个已验证的镜像摘要并保留原数据和备份。
+
+临时检查可运行 `python3 -I -B ci/fetch_wechat_native.py --output extensions/wechat-native`，复核使用 `--verify extensions/wechat-native`。此目录仅作测试，已从 Git 和构建上下文排除。目录内容不同会报错并保留原样。离线构建的可选归档格式见 [说明](ci/source/README.md)，离线和在线使用同样的校验，均不回退到分支头或旧副本。
+
+## 六项独立兼容检查
+
+| 检查 | 验证范围 | 失败处理 |
+|---|---|---|
+| `speed-patch` | 只在解析出的官方 Desktop 摘要上校验四个上游文件、速度补丁和 216 个模拟请求 | 只有原有预检能标记可修复故障，AI 仍只可提交速度补丁及两份哈希文件 |
+| `wechat-runtime` | 在原版 Desktop 上仅挂载两个项目归类适配文件，验证插件发现、授权、原生消息、媒体、配对、好友隔离、进度与项目归类 | 检查 WeChat-Native 的运行时接口 |
+| `wechat-ui` | 仅在原版前端解析冻结依赖，再断网运行 UI 补丁幂等检查、路由测试、至少 21 项 React 配对与进度组件测试和 5 项侧栏群标识测试 | 检查 Webapp 接入点及组件，任何跳过均失败 |
+| `wechat-cron` | 在临时目录生成四个定时任务覆盖文件，单独验证签名、收件人和草稿 | 检查定时任务适配层 |
+| `image-dependencies` | 构建 `full` 阶段，检查官方 Python 环境、原生库、桌面工具、Office、OCR、字体和媒体处理 | 检查上游环境及镜像附加工具 |
+| `integrated-image` | 对最终镜像核对锁文件、六份原版宿主文件备份、补丁和资产，验证内置插件、完整回归、真实 Gateway 与模拟手机 | 任一失败禁止推进镜像 |
+
+每轮只从 Hermes 官方最新正式发布解析一次 Desktop 版本和不可变镜像摘要，排除预发布与草稿。六项检查和可选 Compose 覆盖安装共用这份摘要。上游文件变化时明确报错并暂停推进，待审查后更新适配层。禁止回退到历史镜像或跳过暂停草稿用例。历史数据、工作区和证书的迁移验证仍保留。
+
+主构建沿用原有速度修复和候选重建流程。四个组件检查不依赖速度预检，矩阵中单个失败不会取消其他检查。所有组件、整镜像及同版覆盖安装必须通过，才能继续审核与发布。`review.yml` 仍然只有一个 `test` 作业。
+
+本地可将 `DESKTOP` 设为带标签和完整摘要的官方镜像，用 `bash ci/compat.sh <检查名>` 逐项复现。`integrated-image` 还使用 `ci/build.sh` 规定的版本、平台、仓库和临时目录变量。检查脚本仅构建和验证，不执行推送。

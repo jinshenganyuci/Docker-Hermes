@@ -1,23 +1,43 @@
-name: WeChat compatibility baselines
-on: workflow_call
+name: Desktop components and WeChat overlay
+on:
+  workflow_call:
+    inputs:
+      desktop:
+        type: string
+        required: true
 permissions:
   contents: read
 
 jobs:
-  check:
+  components:
+    name: ${{ matrix.gate }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - release: docker-hermes-104
-            image: ghcr.io/jinshenganyuci/docker-hermes@sha256:2380d81d3f59a44a1e078062b2ccb91639318c006e18c9cef32d2f3f08bf4b9a
-          - release: upstream-desktop-108
-            image: docker.io/nousresearch/hermes-agent:v1.0.8-desktop@sha256:5b209dabce016bec5c3d251b758121cea6e7f91bad7cd6c69b725b51e614a784
+        gate: [wechat-runtime, wechat-ui, wechat-cron, image-dependencies]
     env:
-      IMAGE: ${{ matrix.image }}
-      RELEASE: ${{ matrix.release }}
+      DESKTOP: ${{ inputs.desktop }}
+      GATE: ${{ matrix.gate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Free SDK space on the hosted runner
+        if: matrix.gate == 'image-dependencies'
+        run: sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+      - name: Check one component on the selected Desktop digest
+        run: bash ci/compat.sh "$GATE"
+
+  # Additional installation mode of the same release. Never pull an older baseline.
+  check:
+    name: integrated-image (Desktop overlay)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      IMAGE: ${{ inputs.desktop }}
+      RELEASE: current-desktop
       WN_ENDPOINT: https://phone.invalid
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -25,11 +45,15 @@ jobs:
           persist-credentials: false
       - name: Verify the stock Compose file and isolate the extension
         run: |
+          bash ci/wechat-source.sh extensions/wechat-native
           for script in extensions/wechat-native/scripts/*.sh; do bash -n "$script"; done
           docker compose -f compose.yaml config --quiet
           docker pull "$IMAGE"
       - name: Check discovery, permissions and offline Gateway
-        run: bash extensions/wechat-native/scripts/check.sh "$IMAGE"
+        run: |
+          set -euo pipefail
+          bash extensions/wechat-native/scripts/check.sh "$IMAGE" 2>&1 | tee "$RUNNER_TEMP/wechat-desktop.log"
+          python3 -I -B ci/check_integration.py "$IMAGE" "$RUNNER_TEMP/wechat-desktop.log"
       - name: Compile Desktop assets and validate the optional Compose overlay
         run: |
           bash extensions/wechat-native/scripts/prepare.sh "$IMAGE" "$RELEASE"

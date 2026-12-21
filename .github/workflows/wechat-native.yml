@@ -3,10 +3,28 @@ name: WeChat Native compatibility
 on:
   pull_request:
     paths:
-      - 'extensions/wechat-native/**'
+      - 'wechat-native.lock.json'
+      - 'ci/fetch_wechat_native.py'
+      - 'ci/source/**'
+      - 'tests/test_wechat_lock.py'
       - 'Dockerfile'
       - '.dockerignore'
       - 'ci/build.sh'
+      - 'ci/check-ui.sh'
+      - 'ci/check_wechat.py'
+      - 'ci/check_integration.py'
+      - 'ci/compat.sh'
+      - 'ci/wechat-source.sh'
+      - 'ci/preflight.sh'
+      - 'ci/resolve.py'
+      - 'tests/test_compatibility.py'
+      - 'tests/test_debian_release.py'
+      - 'image/check_venv.py'
+      - 'image/install.sh'
+      - 'image/test_tiers.py'
+      - 'smoke.sh'
+      - 'compose.yaml'
+      - '.github/workflows/desktop.yml'
       - '.github/workflows/wechat-native.yml'
       - '.github/workflows/compatibility.yml'
   workflow_dispatch:
@@ -15,10 +33,44 @@ permissions:
   contents: read
 
 jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      desktop: ${{ steps.up.outputs.desktop }}
+      version: ${{ steps.up.outputs.version }}
+      digest: ${{ steps.up.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: up
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/resolve.py
+
+  probe:
+    name: speed-patch
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      DESKTOP: ${{ needs.resolve.outputs.desktop }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: bash ci/preflight.sh
+
   compatibility:
+    needs: resolve
     uses: ./.github/workflows/compatibility.yml
+    with:
+      desktop: ${{ needs.resolve.outputs.desktop }}
 
   builtin:
+    name: integrated-image (${{ matrix.arch }})
+    needs: resolve
     # Exercise the exact Dockerfile, with no package write access or repair secrets.
     strategy:
       fail-fast: false
@@ -32,16 +84,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - id: up
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 ci/resolve.py
       - name: Free SDK space on the hosted runner
         run: sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
       - name: Test image, Webapp, plugin discovery and simulated delivery offline
         env:
           ARCH: ${{ matrix.arch }}
-          DESKTOP: ${{ steps.up.outputs.desktop }}
-          DIGEST: ${{ steps.up.outputs.digest }}
-          VERSION: ${{ steps.up.outputs.version }}
+          DESKTOP: ${{ needs.resolve.outputs.desktop }}
+          DIGEST: ${{ needs.resolve.outputs.digest }}
+          VERSION: ${{ needs.resolve.outputs.version }}
         run: bash ci/build.sh

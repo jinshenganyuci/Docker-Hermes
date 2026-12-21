@@ -39,6 +39,8 @@ jobs:
       pull-requests: read
     outputs:
       build: ${{ steps.up.outputs.build }}
+      debian_amd64: ${{ steps.up.outputs.debian_amd64 }}
+      comparison: ${{ steps.up.outputs.comparison }}
       desktop: ${{ steps.up.outputs.desktop }}
       version: ${{ steps.up.outputs.version }}
       digest: ${{ steps.up.outputs.digest }}
@@ -62,9 +64,12 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
             printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           fi
-          python3 ci/resolve.py
+          # A screened external publication still has to pass both builds and the normal audit.
+          marker=$(git log -1 --format='%(trailers:key=Debian-AMD64,valueonly)' HEAD)
+          DEBIAN_AMD64="$marker" python3 ci/resolve.py
 
   probe:
+    name: speed-patch
     needs: resolve
     if: needs.resolve.outputs.build == 'true'
     runs-on: ubuntu-24.04
@@ -160,11 +165,15 @@ jobs:
           retention-days: 1
 
   compatibility:
-    needs: [resolve, probe]
-    if: needs.resolve.outputs.build == 'true' && needs.probe.result == 'success'
+    # Collect diagnoses even when speed probing fails. No repair secrets here.
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
     uses: ./.github/workflows/compatibility.yml
+    with:
+      desktop: ${{ needs.resolve.outputs.desktop }}
 
   build:
+    name: integrated-image (${{ matrix.variant }})
     needs: [resolve, probe, suggest]
     if: >-
       !cancelled() && needs.resolve.result == 'success' && needs.probe.result == 'success' &&
@@ -174,8 +183,10 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { arch: amd64, runner: ubuntu-24.04 }
-          - { arch: arm64, runner: ubuntu-24.04-arm }
+          - { arch: amd64, variant: amd64, runner: ubuntu-24.04 }
+          - arch: ${{ needs.resolve.outputs.debian_amd64 == 'true' && 'amd64' || 'arm64' }}
+            variant: ${{ needs.resolve.outputs.comparison }}
+            runner: ${{ needs.resolve.outputs.debian_amd64 == 'true' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 95
     env:
@@ -209,7 +220,7 @@ jobs:
         run: bash ci/build.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: candidate-${{ matrix.arch }}
+          name: candidate-${{ matrix.variant }}
           path: |
             image/tiers.patch
             image/before.sha256
@@ -217,13 +228,13 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Freeze the tested image
-        if: needs.probe.outputs.repair == 'false' && (inputs.mode || 'release') == 'release'
+        if: needs.resolve.outputs.debian_amd64 == 'false' && needs.probe.outputs.repair == 'false' && (inputs.mode || 'release') == 'release'
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
           docker save "hermes-ci:$ARCH" | gzip -1 > image.tar.gz
           sha256sum image.tar.gz > SHA256SUMS
-      - if: needs.probe.outputs.repair == 'false' && (inputs.mode || 'release') == 'release'
+      - if: needs.resolve.outputs.debian_amd64 == 'false' && needs.probe.outputs.repair == 'false' && (inputs.mode || 'release') == 'release'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: tested-${{ matrix.arch }}
@@ -253,7 +264,7 @@ jobs:
           path: candidate
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: candidate-arm64
+          name: candidate-${{ needs.resolve.outputs.comparison }}
           path: comparison
       - id: match
         env:
@@ -339,7 +350,7 @@ jobs:
           path: candidate
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: candidate-arm64
+          name: candidate-${{ needs.resolve.outputs.comparison }}
           path: comparison
       - name: Verify the exact candidate and extract upstream data without running it
         env:
@@ -367,6 +378,14 @@ jobs:
         run: |
           test -n "$APPROVED" && test "$APPROVED" = "$EXPECTED" || exit 1
           echo "Independent review passed for $APPROVED" >> "$GITHUB_STEP_SUMMARY"
+      - name: Record the approved Debian handoff
+        if: needs.resolve.outputs.debian_amd64 == 'true' && needs.probe.outputs.repair == 'false' && (inputs.mode || 'release') == 'release'
+        env:
+          APPROVED: ${{ steps.audit.outputs.approved }}
+        run: |
+          set -euo pipefail
+          echo "Debian linux/amd64 $GITHUB_SHA $DESKTOP $APPROVED" | tee -a "$GITHUB_STEP_SUMMARY"
+          sha256sum wechat-native.lock.json | tee -a "$GITHUB_STEP_SUMMARY"
 
   merge:
     needs: [resolve, probe, build, compatibility, verify, propose, pr-check, audit]
@@ -430,7 +449,7 @@ jobs:
   stage:
     needs: [resolve, probe, build, compatibility, verify, audit]
     if: >-
-      !cancelled() && github.ref == 'refs/heads/main' && (inputs.mode || 'release') == 'release' &&
+      !cancelled() && needs.resolve.outputs.debian_amd64 == 'false' && github.ref == 'refs/heads/main' && (inputs.mode || 'release') == 'release' &&
       needs.resolve.result == 'success' && needs.probe.result == 'success' && needs.probe.outputs.repair == 'false' &&
       needs.build.result == 'success' && needs.compatibility.result == 'success' && needs.verify.result == 'success' &&
       needs.audit.result == 'success' && needs.audit.outputs.approved != '' &&
@@ -478,7 +497,7 @@ jobs:
   publish:
     needs: [resolve, stage, audit, verify, probe]
     if: >-
-      !cancelled() && needs.probe.outputs.repair == 'false' && needs.audit.result == 'success' &&
+      !cancelled() && needs.resolve.outputs.debian_amd64 == 'false' && needs.probe.outputs.repair == 'false' && needs.audit.result == 'success' &&
       needs.audit.outputs.approved != '' && needs.audit.outputs.approved == needs.verify.outputs.digest &&
       github.ref == 'refs/heads/main' && needs.stage.result == 'success' && (inputs.mode || 'release') == 'release'
     runs-on: ubuntu-24.04

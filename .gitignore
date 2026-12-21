@@ -18,3 +18,4 @@
 *.bak
 .DS_Store
 /.work/
+/extensions/wechat-native/
