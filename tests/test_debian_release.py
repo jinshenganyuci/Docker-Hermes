@@ -72,11 +72,15 @@ class DebianReleaseTests(unittest.TestCase):
         for key in labels:
             self.assertEqual(check(**{key: 'stale'}), 'true')
 
-    def test_handoff_keeps_the_independent_verdict_and_blocks_actions_upload(self):
+    def test_handoff_archives_only_primary_build_and_keeps_registry_upload_external(self):
         workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/desktop.yml').read_text()
         self.assertIn('trailers:key=Debian-AMD64,valueonly', workflow)
         self.assertIn("debian_amd64 == 'true' && 'amd64'", workflow)
         self.assertIn("debian_amd64 == 'true' && 'ubuntu-24.04'", workflow)
+        freeze = workflow.split('      - name: Freeze the tested image\n')[1].split('\n  verify:')[0]
+        self.assertEqual(freeze.count("if: matrix.variant != 'amd64-recheck' && needs.probe.outputs.repair == 'false' && (inputs.mode || 'release') == 'release'"), 2)
+        self.assertIn('name: tested-${{ matrix.arch }}', freeze)
+        self.assertIn('sha256sum image.tar.gz > SHA256SUMS', freeze)
         for gate in ('stage', 'publish'):
             config = workflow.split('\n  ' + gate + ':\n')[1].split('\n    runs-on:')[0]
             self.assertIn("needs.resolve.outputs.debian_amd64 == 'false'", config)

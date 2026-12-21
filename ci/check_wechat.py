@@ -23,7 +23,8 @@ def main():
         selected = modules - cron
         assert {'test_native_profiles', 'test_pairing_client', 'test_hermes', 'test_room_name',
                 'test_layers', 'test_projects', 'test_progress', 'test_progress_store',
-                'test_progress_signals'} <= selected
+                'test_progress_signals', 'test_delivery_policy', 'test_dispatch', 'test_mcp_stdio',
+                'test_proactive', 'test_webctx'} <= selected
         from gateway.session_recovery import SessionRecoveryMixin
         from tui_gateway.methods_projects import _project_tree_row
         from wechat_native.hermes.adapter import NativeAdapter
@@ -31,7 +32,7 @@ def main():
         assert NativeAdapter.file_new_session is file_new_session
         assert callable(SessionRecoveryMixin._create_session_row) and callable(_project_tree_row)
     suite = unittest.defaultTestLoader.loadTestsFromNames(sorted(selected))
-    minimum = 22 if mode == 'wechat-cron' else 327
+    minimum = 22 if mode == 'wechat-cron' else 350
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful() or result.skipped or result.expectedFailures or result.testsRun < minimum:
         raise SystemExit('Compatibility tests failed, empty or skipped')

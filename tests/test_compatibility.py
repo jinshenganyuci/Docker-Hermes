@@ -52,9 +52,11 @@ class CompatibilityTests(unittest.TestCase):
             self.assertIn("needs.build.result == 'success'", block)
 
     def test_rejects_partial_runs_and_unexpected_skips(self):
-        log = 'Ran 349 tests in 1.3s\n\nOK\nPASS: real gateway, native project filing, slow-turn progress and profile boundaries\n'
+        draft = 'PASS real MCP draft with managed owner and no dispatch\n'
+        log = draft + 'Ran 372 tests in 1.3s\n\nOK\nPASS: real gateway, native project filing, slow-turn progress and profile boundaries\n'
         verify('ci:amd64', log)
-        for broken in (log.replace('349', '0'), log.replace('349', '348'), log.replace('OK', 'OK (skipped=1)'),
+        for broken in (log.replace('372', '0'), log.replace('372', '371'), log.replace('OK', 'OK (skipped=1)'),
+                       log.replace(draft, ''), draft + log,
                        log.replace('PASS:', 'FAIL:'), log.replace('native project filing', 'unknown'),
                        log.replace('slow-turn progress', 'unknown'), log + log):
             with self.assertRaises(ValueError):

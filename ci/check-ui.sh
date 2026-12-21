@@ -28,7 +28,7 @@ assert r['success'] and len(cases) == r['numTotalTests'] == r['numPassedTests']
 assert all(test['status'] == 'passed' for test in cases)
 suites = {Path(row['name']).name: row['assertionResults'] for row in r['testResults']}
 assert len(r['testResults']) == 2 and set(suites) == {'WechatNative.test.tsx', 'WechatRoomBadge.test.tsx'}
-for file, minimum, label in [('WechatNative.test.tsx', 21, 'pairing and progress'), ('WechatRoomBadge.test.tsx', 5, 'room badge')]:
+for file, minimum, label in [('WechatNative.test.tsx', 23, 'pairing, progress and delivery'), ('WechatRoomBadge.test.tsx', 5, 'room badge')]:
     count = len(suites[file])
     assert count >= minimum, (file, count)
     print('PASS', count, 'React', label, 'tests, no skips')

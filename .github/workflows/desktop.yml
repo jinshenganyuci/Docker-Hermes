@@ -228,13 +228,14 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Freeze the tested image
-        if: needs.resolve.outputs.debian_amd64 == 'false' && needs.probe.outputs.repair == 'false' && (inputs.mode || 'release') == 'release'
+        # The independent amd64 recheck verifies the candidate without uploading a duplicate archive.
+        if: matrix.variant != 'amd64-recheck' && needs.probe.outputs.repair == 'false' && (inputs.mode || 'release') == 'release'
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
           docker save "hermes-ci:$ARCH" | gzip -1 > image.tar.gz
           sha256sum image.tar.gz > SHA256SUMS
-      - if: needs.resolve.outputs.debian_amd64 == 'false' && needs.probe.outputs.repair == 'false' && (inputs.mode || 'release') == 'release'
+      - if: matrix.variant != 'amd64-recheck' && needs.probe.outputs.repair == 'false' && (inputs.mode || 'release') == 'release'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: tested-${{ matrix.arch }}

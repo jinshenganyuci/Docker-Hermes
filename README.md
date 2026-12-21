@@ -4,7 +4,7 @@
 
 以 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) 的稳定版 Desktop 为基础，构建独立维护的 **full-r3** 全能镜像。单容器保留官方 Gateway、Webapp、定时调度与虚拟桌面入口。本项目与上游官方发行版独立。
 
-> 微信分层升级这次由 Debian 仅发布 `linux/amd64`。对应的 `latest`、版本和提交标签都只含 amd64。使用其他架构时请保留原镜像摘要，拉取前先检查目标标签的平台。
+> 本次微信 0.10.0 更新由 GitHub Actions 构建，Debian 核验并发布 `linux/amd64` 镜像。对应的 `latest`、版本和提交标签都只含 amd64。使用其他架构时请保留原镜像摘要，拉取前先检查目标标签的平台。
 
 ## 首次使用
 
@@ -34,6 +34,8 @@ docker compose exec -T hermes cat /opt/hermes/.wechat-native-builtin  # 应输�
 微信默认关闭。主档案打开「连接 → 消息平台 → WeChat Native」可查看[首次配对说明](https://github.com/jinshenganyuci/WeChat-Native/blob/main/extensions/wechat-native/README.md)。首次使用需要兼容的手机端、配对文件和明确授权，主动发送与例行任务投递还需独立的投递密钥。官方 Weixin 和原有定时任务可继续使用。旧版外挂用户请按文档保留设备与账本，移除旧的程序挂载后再升级。
 
 会话可以自动归入微信项目。聊天过程提示由原有管理页控制，单聊的原生“正在输入”需要手机端 Hook 和守护进程均支持 0.9.0。升级容器不会更新手机端。
+
+0.10.0 支持桌面和网页端的主动发送确认。可选的 stdio MCP 只创建草稿。默认仅允许向本人和文件传输助手主动发送。向好友或群主动发送需要主档案和当前手机配对分别授权，每次发送仍需确认。手机端外发开关需要新版守护进程和独立面板，群内原生 @ 还需要新版 Hook。详见[本次锁定版本的说明](https://github.com/jinshenganyuci/WeChat-Native/blob/2c1aae619230732765ebb8eff58f70b79cd5a8c8/extensions/wechat-native/README.md)。
 
 ## 功能
 
@@ -170,7 +172,7 @@ docker run --rm --network none --user hermes --tmpfs /opt/data:uid=10000,gid=100
 
 ### Debian 单架构发布
 
-当发布提交在末尾注明 `Debian-AMD64: sha256:<已验证的官方 Desktop 摘要>` 时，工作流仍然先解析上游最新稳定版。推送或手工运行时，若摘要变化就停止。匹配时在两台独立 amd64 运行器分别构建，比较三份补丁文件并执行原有独立审核。Actions 不上传镜像。确认相同提交、上游、锁文件和补丁摘要已通过所有检查后，由 Debian 上传本地验收的 amd64 镜像，回拉验证通过后再更新版本标签和 `latest`。
+当发布提交在末尾注明 `Debian-AMD64: sha256:<已验证的官方 Desktop 摘要>` 时，工作流仍然先解析上游最新稳定版。推送或手工运行时，若摘要变化就停止。匹配时在两台独立 amd64 运行器分别构建，比较三份补丁文件并执行原有独立审核。常规发布时主构建保留一份 `tested-amd64` 归档。全部检查通过后，由 Debian 下载并核对归档、提交、上游摘要和插件锁，验证镜像后再上传 GHCR，回拉验证通过后再更新版本标签和 `latest`。
 
 定时检查会核对已发布的单架构镜像。后续上游摘要变化或后续提交没有该标记时，继续使用常规双架构流程。
 
