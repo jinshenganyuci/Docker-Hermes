@@ -13,13 +13,10 @@ import unicodedata
 
 from . import favorites, proactive_pending as pending
 from .access import AccessError, _person
+from .outbound import attachment_hint
 from .proactive_pending import Invalid, digest
 
 TOOL = "wechat_send"
-MODEL_HINT = ("本轮微信通讯录和主动发送使用 wechat_send。若只看到原生发现工具，先用 tool_describe "
-              "查 wechat_send，再用 tool_call。发送时 target 照抄用户指定的原始收件人称呼，不要从候选中猜 ID。"
-              "给他人创建定时任务用 schedule，发送给本人定时任务用原生 cronjob。"
-              "必须逐字转达确认单和候选列表，不要自行确认或宣称尚未发送的消息已发送。")
 _DENIED = "只有管理员的微信私聊和 WebUI 主智能体可以使用主动发送。"
 _UNAVAILABLE = "无法核实本次请求的结果，请先检查微信或任务记录，避免重复发送。"
 _CONTROL = re.compile(r"/?(?:(确认|取消)发送[ \t]+([a-fA-F0-9]{8})|选择发送[ \t]+([a-fA-F0-9]{8})[ \t]+([1-9][0-9]?))")
@@ -269,9 +266,9 @@ def _payload(service, actor, args, choices):
             path = Path(_value(filename, 4096))
             item = service.spool.snapshot(path, service.profiles.path("default"), True)
             payload["media"].append(item)
-    except Exception:
+    except Exception as exc:
         pending.discard(service, payload)
-        raise Invalid("无法安全读取附件。请使用管理员工作区或媒体缓存内可用的文件。") from None
+        raise Invalid(attachment_hint(exc)) from None
     return payload
 
 
@@ -410,21 +407,26 @@ def _request(service, actor, args):
 
 def _run(service, actor, args):
     key = (actor.source, actor.session, actor.turn)
+    render = True
     try:
         result = _request(service, actor, args)
         actor.guard(service)
     except Invalid as problem:
         result = {"state": "denied", "message": str(problem)}
+        # Reject a model's unauthorized tool attempt without replacing an
+        # otherwise ordinary reply. Explicit user decisions still get a receipt.
+        render = _control(actor.words) is not None
     except AccessError:
         return {"error": _DENIED}
     except Exception:
         result = {"state": "unknown", "message": _UNAVAILABLE}
     if not actor.live():
         return {"error": _DENIED}
-    with _LOCK:
-        old = _cache(key)
-        if not old or result["state"] in ("pending", "choose", "sent", "scheduled", "cancelled"):
-            _cache(key, result["message"])
+    if render:
+        with _LOCK:
+            old = _cache(key)
+            if not old or result["state"] in ("pending", "choose", "sent", "scheduled", "cancelled"):
+                _cache(key, result["message"])
     return result
 
 
@@ -445,7 +447,7 @@ def _tool(args, **_):
         if result.get("state") in ("pending", "choose"):
             # The native final-output hook prints the immutable card. The model
             # receives no capability code and cannot fabricate a follow-up turn.
-            result = {"state": result["state"], "message": "已生成确认单，请回复“请核对微信发送确认单”。尚未发送。"}
+            result = {"state": result["state"], "message": "已生成确认单，尚未发送或创建定时任务。"}
     except Exception:
         result = {"error": _DENIED}
     return json.dumps(result, ensure_ascii=False)
@@ -454,8 +456,8 @@ def _tool(args, **_):
 def register_tool(ctx):
     description = ("仅供管理员主动发微信或搜索分身通讯录。target 必须是用户本轮提供的原始称呼、微信 ID、群名、群 ID、"
                    "我或文件传输助手，切勿自行选择重名候选。send 支持文字、JPEG/PNG、GIF、文件和 MP4 附件。"
-                   "发给其他好友和群先出确认单，单独的选择、确认、取消命令仅从本轮用户输入读取，工具不得编造。"
-                   "指定好友/群定时投递用 schedule，指定本人用原生 cronjob。候选、确认单、回执须逐字回传。")
+                   "发给其他好友和群时，系统会显示确认单。选择、确认、取消只能由用户在本轮单独输入，工具不得编造。"
+                   "指定好友或群定时投递用 schedule，指定本人用原生 cronjob。缺少成功回执时不要宣称已经发送。")
     ctx.register_tool(name=TOOL, toolset=TOOL, description=description, handler=_tool,
         default_platforms=("cli", "desktop", "wechat_native_owner_turn"),
         schema={"name": TOOL, "description": description, "parameters": {

@@ -167,6 +167,12 @@ class ProactiveTests(unittest.TestCase):
         self.assertEqual(data["event_id"], "")
         self.assertRegex(data["confirmation"], r"^[a-f0-9]{64}$")
 
+    def test_model_tool_denial_does_not_override_an_unrelated_reply(self):
+        denied = self.request("定时任务有哪些", source="webui")
+        self.assertEqual(denied["state"], "denied")
+        self.assertIsNone(p.web_card(self.root.name, "a" * 48))
+        self.send.assert_not_called()
+
     def test_no_guess_after_rename_or_expiry_or_session_reset(self):
         result = self.request()
         self.contacts[1]["remark"] = "更名"
@@ -204,7 +210,10 @@ class ProactiveTests(unittest.TestCase):
         self.assertEqual(self.request("确认发送 " + code_from(first), "b")["state"], "sent")
         self.assertFalse(list(self.service.spool.root.iterdir()))
         data["media"] = [str(self.root / "send-approval.sqlite")]
-        self.assertEqual(self.request("给小李发文件", "c", args=data)["state"], "denied")
+        denied = self.request("给小李发文件", "c", args=data)
+        self.assertEqual(denied["state"], "denied")
+        self.assertIn("目录", denied["message"])
+        self.assertNotIn("send-approval.sqlite", denied["message"])
         self.send.assert_called_once()
 
     def test_no_timing_bypass_or_fabricated_recipient(self):
