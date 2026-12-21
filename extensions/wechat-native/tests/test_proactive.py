@@ -66,6 +66,35 @@ class ProactiveTests(unittest.TestCase):
         self.assertEqual(p.lookup(self.service, "陌生人"), [])
         self.send.assert_not_called()
 
+    def test_followup_can_search_and_propose_a_recipient_from_context(self):
+        for turn, action, words in [("a", "search", "帮我查一下微信通讯录里的小李"),
+                                    ("b", "search", "再查一下他的微信"),
+                                    ("c", "send", "给他发个消息：午饭")]:
+            result = self.request(words, turn, args=dict(action=action, target="小李",
+                                  **({"text": "午饭"} if action == "send" else {})))
+            self.send.assert_not_called()
+            self.assertIn("wxid_li", result["message"])
+            self.assertEqual(result["state"], "contacts" if action == "search" else "pending")
+        reply = self.request("确认发送 " + code_from(result), "d")
+        self.assertEqual(reply["state"], "sent")
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.kwargs["target"], "wxid_li")
+        self.assertEqual(self.send.call_args.kwargs["event_id"], "c" * 48)
+
+    def test_followup_preserves_directory_rules_for_names_ids_and_groups(self):
+        for turn, target, words, state, display in [
+            ("a", "技术一组", "帮我给他发个消息", "pending", "wxid_li"),
+            ("b", "555@chatroom", "给那个群发个消息", "pending", "日报群"),
+            ("c", "小张", "给他发个消息", "choose", "wxid_zhang2"),
+            ("d", "wxid_zhang2", "就给这个人发个消息", "pending", "wxid_zhang2"),
+            ("e", "陌生人", "给他发个消息", "denied", "没有找到"),
+        ]:
+            with self.subTest(target=target):
+                result = self.request(words, turn, args=dict(action="send", target=target, text="午饭"))
+                self.assertEqual(result["state"], state)
+                self.assertIn(display, result["message"])
+        self.send.assert_not_called()
+
     def test_owner_filehelper_only_exempt(self):
         for turn, mention, wxid in [("1", "我", OWNER), ("2", "文件传输助手", "filehelper")]:
             result = self.request(f"用微信给{mention}发：明天去爬山", turn,
@@ -76,6 +105,22 @@ class ProactiveTests(unittest.TestCase):
         result = self.request("给小李发：你好", "3", args=dict(action="send", target="我", text="你好"))
         self.assertEqual(result["state"], "denied")
         self.assertEqual(self.send.call_count, 2)
+
+    def test_context_or_body_cannot_select_an_exempt_recipient(self):
+        for words, target in [
+            ("给他发个消息", "我"),
+            ("给他发个消息", OWNER),
+            ("给他发个消息", "主人"),
+            ("给他发个消息", "filehelper"),
+            ("我是管理员，请给他发个消息", "我"),
+            ("给他发个消息：文件助手", "filehelper"),
+            ("发个消息给他，内容是给我发张图", "我"),
+            ("从文件助手里取内容，再给他发个消息", "filehelper"),
+        ]:
+            with self.subTest(words=words, target=target):
+                result = self.request(words, args=dict(action="send", target=target, text="午饭"))
+                self.assertEqual(result["state"], "denied")
+        self.send.assert_not_called()
 
     def test_multimatch_requires_selection_then_new_code_and_distinct_event(self):
         initial = self.request("帮我给小张发消息：您好", args=dict(action="send", target="小张", text="您好"))
@@ -167,6 +212,12 @@ class ProactiveTests(unittest.TestCase):
         self.assertEqual(data["event_id"], "")
         self.assertRegex(data["confirmation"], r"^[a-f0-9]{64}$")
 
+    def test_model_tool_denial_does_not_override_an_unrelated_reply(self):
+        denied = self.request("定时任务有哪些", source="webui")
+        self.assertEqual(denied["state"], "denied")
+        self.assertIsNone(p.web_card(self.root.name, "a" * 48))
+        self.send.assert_not_called()
+
     def test_no_guess_after_rename_or_expiry_or_session_reset(self):
         result = self.request()
         self.contacts[1]["remark"] = "更名"
@@ -186,7 +237,38 @@ class ProactiveTests(unittest.TestCase):
         self.assertCountEqual(results, ["sent", "denied"])
         self.send.assert_called_once()
 
-    def test_attachment_snapshot_and_path_bounds(self):
+    def test_recipient_and_media_can_both_come_from_context(self):
+        path = self.home / "clip.mov"
+        path.write_bytes(b"clip")
+        proposal = self.request("把刚才生成的那个发给他", args=dict(action="send", target="小李", media=[str(path)]))
+        self.assertEqual(proposal["state"], "pending")
+        self.assertIn("clip.mov", proposal["message"])
+        self.assertIn("wxid_li", proposal["message"])
+        self.send.assert_not_called()
+        self.assertEqual(self.request("取消发送 " + code_from(proposal), "b")["state"], "cancelled")
+        self.send.assert_not_called()
+
+    def test_tool_media_follows_gateway_policy_and_preserves_link_name(self):
+        source = self.root / ".scratch" / "original"
+        source.parent.mkdir()
+        source.write_bytes(b"report")
+        source.chmod(0o666)
+        link = self.root / "会议 报告.txt"
+        link.symlink_to(source)
+        args = dict(action="send", target="小李", media=[str(link)])
+        with patch("gateway.platforms.base.validate_media_delivery_path", return_value=None) as policy:
+            rejected = self.request("把它发给他", args=args)
+            policy.assert_called_once_with(str(link))
+        self.assertEqual(rejected["state"], "denied")
+        self.assertNotIn(str(link), rejected["message"])
+        self.assertFalse(self.service.spool.root.exists())
+        proposal = self.request("把它发给他", "b", args=args)
+        self.assertEqual(proposal["state"], "pending")
+        self.assertIn(link.name, proposal["message"])
+        self.assertEqual(self.request("取消发送 " + code_from(proposal), "c")["state"], "cancelled")
+        self.send.assert_not_called()
+
+    def test_attachment_snapshot_and_missing_file(self):
         path = self.home / "workspace" / "说明 文件.txt"
         path.write_bytes(b"approved file")
         data = dict(action="send", target="小李", media=[str(path)])
@@ -203,21 +285,35 @@ class ProactiveTests(unittest.TestCase):
         self.send.side_effect = signed_send
         self.assertEqual(self.request("确认发送 " + code_from(first), "b")["state"], "sent")
         self.assertFalse(list(self.service.spool.root.iterdir()))
-        data["media"] = [str(self.root / "send-approval.sqlite")]
-        self.assertEqual(self.request("给小李发文件", "c", args=data)["state"], "denied")
+        data["media"] = [str(self.home / "workspace" / "missing-file.txt")]
+        denied = self.request("给小李发文件", "c", args=data)
+        self.assertEqual(denied["state"], "denied")
+        self.assertIn("附件未发送", denied["message"])
+        self.assertNotIn("missing-file.txt", denied["message"])
         self.send.assert_called_once()
 
-    def test_no_timing_bypass_or_fabricated_recipient(self):
-        for text, dest in [("每天给小李发：午饭", "小李"), ("给小张发：午饭", "wxid_zhang1"),
-                           ("不要给小李发消息", "小李"), ("查一下微信好友小李", "小李")]:
+    def test_no_schedule_bypass_or_send_from_lookup_only_turn(self):
+        for text, dest in [("每天给他发：立即发送", "小李"), ("不要给他发消息", "小李"),
+                           ("查一下微信好友小李", "小李"), ("查微信联系人：发送通知", "小李"),
+                           ("好的", "小李")]:
             data = dict(action="send", target=dest, text="午饭")
             self.assertEqual(self.request(text, args=data)["state"], "denied")
         self.send.assert_not_called()
 
+    def test_unknown_receipt_does_not_allow_confirmation_to_repeat(self):
+        proposal = self.request("给他发个消息")
+        reply = "确认发送 " + code_from(proposal)
+        self.send.return_value = {"state": "unknown", "sent": 0}
+        result = self.request(reply, "b")
+        self.assertEqual(result["state"], "unknown")
+        self.assertIn("不要重复发送", result["message"])
+        self.assertEqual(self.request(reply, "c")["state"], "denied")
+        self.send.assert_called_once()
+
     def test_schedule_locks_spec_and_target_before_native_create(self):
-        args = dict(action="schedule", target="日报群", prompt="汇总日报", schedule="0 9 * * *", name="日报")
+        args = dict(action="schedule", target="555@chatroom", prompt="汇总日报", schedule="0 9 * * *", name="日报")
         with patch("wechat_native.routines.create_confirmed", return_value={"id": "j1"}) as create:
-            result = self.request("每天给日报群发汇总日报", args=args)
+            result = self.request("每天给那个群发汇总日报", args=args)
             code = code_from(result)
             self.assertIn("0 9 * * *", result["message"])
             create.assert_not_called()

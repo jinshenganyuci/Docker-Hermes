@@ -122,16 +122,6 @@ def current() -> tuple[str, str, str] | None:
         return None
 
 
-def _pre_llm_call(**_kwargs):
-    active = current()
-    if active is None:
-        return None
-    from . import proactive
-    if proactive.intent(active[2].strip()):
-        return {"context": proactive.MODEL_HINT}
-    return None
-
-
 def _transform_llm_output(**_kwargs):
     active = current()
     if active is None:
@@ -141,5 +131,4 @@ def _transform_llm_output(**_kwargs):
 
 
 def register(ctx):
-    ctx.register_hook("pre_llm_call", _pre_llm_call)
     ctx.register_hook("transform_llm_output", _transform_llm_output)

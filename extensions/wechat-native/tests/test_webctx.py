@@ -149,18 +149,18 @@ class WebTurnTests(unittest.TestCase):
         self.assertIsNone(webctx.current())
         self.read.assert_called_once()
 
-    def test_hooks_use_admission_id_and_do_not_disable_streaming(self):
+    def test_only_output_hook_uses_admission_id_without_disabling_streaming(self):
         presented = Mock(return_value="trusted confirmation card")
-        features = SimpleNamespace(intent=lambda text: text == "确认发送 abcdef01", MODEL_HINT="turn-only hint",
-                                   web_card=presented)
+        features = SimpleNamespace(web_card=presented)
         ctx = SimpleNamespace(register_hook=Mock())
         webctx.register(ctx)
         hooks = {call.args[0]: call.args[1] for call in ctx.register_hook.call_args_list}
-        self.assertEqual(set(hooks), {"pre_llm_call", "transform_llm_output"})
+        self.assertEqual(set(hooks), {"transform_llm_output"})
         self.assertTrue(all(not call.kwargs for call in ctx.register_hook.call_args_list))
         with patch.dict(vars(wechat_native), {"proactive": features}):
-            self.assertEqual(hooks["pre_llm_call"](turn_id="model-turn"), {"context": "turn-only hint"})
             self.assertEqual(hooks["transform_llm_output"](turn_id="model-turn"), "trusted confirmation card")
             presented.assert_called_once_with("local-test", "admission-test")
-            self.row.payload["text"] = "只是问候"
-            self.assertIsNone(hooks["pre_llm_call"](turn_id="model-turn"))
+            presented.reset_mock()
+            self.row.principal_id = "uid:2000"
+            self.assertIsNone(hooks["transform_llm_output"](turn_id="model-turn"))
+            presented.assert_not_called()

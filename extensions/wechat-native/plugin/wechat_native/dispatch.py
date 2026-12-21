@@ -201,7 +201,7 @@ def _upload(db, phone, key, part, cancelled):
     content = phone.upload_media(Path(part["path"]), part["type"], part["filename"],
                                  sha256=part["sha256"], upload_id=_row(db, key)["upload"],
                                  checkpoint=checkpoint, cancelled=cancelled)
-    if (content.keys() != {"type", "media_id", "sha256"} or content["type"] != part["type"]
+    if (content.keys() != {"type", "media_id", "sha256"} or content["type"] not in (part["type"], "file")
             or content["sha256"] != part["sha256"] or not _action_id(content["media_id"])):
         raise PhoneError(0, "invalid_upload_receipt")
     return content
@@ -230,7 +230,7 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
     """Synchronous API for an already authorized request. Run in a worker.
 
     The caller owns any supplied Spool snapshots and can discard them on return.
-    Raw paths are copied here only from the approved primary workspace/cache.
+    Only an authorized primary agent can supply raw paths.
     """
     owned = []
     result = {"state": "denied", "sent": 0, "parts": 0}
@@ -243,10 +243,9 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
             return result
         _secret()  # Fail closed before copying or uploading media when the deployment is not provisioned.
         binding, phone = service.phone.binding, service.phone
-        until = time.monotonic() + timeout
 
         def allowed():
-            return (time.monotonic() < until and live() and service.phone is phone and phone.binding == binding
+            return (live() and service.phone is phone and phone.binding == binding
                     and sandbox_allows(owner, target) and owner_id(service) == owner)
 
         if (not isinstance(media, (list, tuple)) or len(media) > 10 or not isinstance(text, str)
@@ -294,11 +293,17 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
                     payloads[k] = {"type": "text", "text": part}
                 else:
                     payloads[k] = _upload(db, phone, k, part,
-                                          lambda: time.monotonic() >= until or phone.binding != binding)
+                                          lambda: time.time() >= expires or service.phone is not phone
+                                          or phone.binding != binding)
+            # A long transfer uses the original grant deadline. Only start the
+            # synchronous receipt wait once every attachment is ready.
+            until = time.monotonic() + timeout
             for key in keys:
                 state = _row(db, key)["state"]
                 if state == "ready":
-                    if time.time() >= expires or not allowed():
+                    if time.time() >= expires or time.monotonic() >= until:
+                        return {**result, "state": "failed", "code": "expired"}
+                    if not allowed():
                         return result
                     request = {"binding": binding, "action": "send", "content": payloads[key],
                                "target": {"type": "room" if target.endswith("@chatroom") else "contact", "id": target},

@@ -183,6 +183,9 @@ class Phone:
                 conn.request(method, "/v1/" + path, body=body, headers=fields)
                 with conn.getresponse() as res:
                     if res.status != expected:
+                        if (method == "POST" and path == "uploads" and res.status == 422
+                                and res.headers.get_all("X-Error-Code") == ["invalid_media"]):
+                            raise PhoneError(422, "invalid_media")
                         if res.status == 409 and (binary or path.endswith("/media")):
                             codes = res.headers.get_all("X-Error-Code")
                             if method == "PATCH" and codes == ["offset_mismatch"]:
@@ -247,11 +250,10 @@ class Phone:
             if result.get("max_bytes") or result.get("mime_types"):
                 raise PhoneError(422, "unsupported_capability")
         if kind == "video":
-            from .transport_media import _LIMIT, _MIME
+            from .transport_media import _MIME
             size, mimes = result.get("max_bytes"), result.get("mime_types")
             _require(type(size) is int and size > 0 and isinstance(mimes, list) and mimes
                      and all(mime in _MIME[kind] for mime in mimes) and len(set(mimes)) == len(mimes))
-            result = {**result, "max_bytes": min(size, _LIMIT[kind])}
         return result
 
     def transcript(self, event: dict, *, allowed: Callable[[], bool] | None = None) -> str:

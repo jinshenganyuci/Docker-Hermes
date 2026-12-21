@@ -52,7 +52,13 @@ SEND_CASES = {
 }
 ROUTINE_TOOL = "cronjob_manage"
 ROUTINE_REQUEST = "两小时后提醒我一次：DELIVERY_ONCE"
+ROUTINE_GROUP = "两小时后提醒我一次：DELIVERY_ONCE_GROUP"
 ROUTINE_NAME = "DELIVERY_ONCE"
+MCP_TOOL = "mcp__fixture__ping"
+MCP_DESCRIPTION = "Return the fixed offline test response."
+MCP_RESULT = "NATIVE_MCP_PONG"
+ROUTINE_LIST = "定时任务有哪些"
+OLD_HINTS = ("本轮微信通讯录和主动发送使用", "用户当前明确提出微信收藏请求时")
 
 
 class Attachment(NamedTuple):
@@ -64,6 +70,50 @@ class Attachment(NamedTuple):
     @property
     def sha256(self):
         return hashlib.sha256(self.payload).hexdigest()
+
+
+def serve_mcp():
+    from mcp.server.mcpserver import MCPServer
+
+    server = MCPServer("fixture", log_level="ERROR")
+
+    @server.tool(description=MCP_DESCRIPTION)
+    def ping() -> str:
+        return MCP_RESULT
+
+    server.run(transport="stdio")
+
+
+def tool_result(messages, call_id):
+    last_user = max(i for i, message in enumerate(messages) if message.get("role") == "user")
+    return next((str(m.get("content")) for m in reversed(messages[last_user + 1:])
+                 if m.get("role") == "tool" and m.get("tool_call_id") == call_id), None)
+
+
+def offer_tool(choice, messages, tools, name, arguments, call_id, denied, *, description):
+    """Use a real advertised schema or Hermes' native per-session discovery bridge."""
+    def emit(tool, args, ident):
+        choice["finish_reason"] = "tool_calls"
+        choice["message"].update(content=None, tool_calls=[{
+            "id": ident, "type": "function", "function": {"name": tool, "arguments": json.dumps(args)},
+        }])
+
+    if schema := tools.get(name):
+        actual = schema.get("description", "")
+        if description in actual:
+            emit(name, arguments, call_id)
+            return
+    elif {"tool_describe", "tool_call"} <= tools.keys():
+        describe_id = call_id + "_describe"
+        listing = tool_result(messages, describe_id)
+        if listing is None:
+            emit("tool_describe", {"names": [name]}, describe_id)
+            return
+        schema = json.loads(listing)["tools"].get(name)
+        if schema and description in schema["description"]:
+            emit("tool_call", {"calls": [{"name": name, "arguments": arguments}]}, call_id)
+            return
+    choice["message"]["content"] = denied
 
 
 def fixtures(home):
@@ -87,7 +137,7 @@ def fixtures(home):
         "tone": Attachment(home / "cache/audio/tone.wav", "file", "audio/wav", tone),
         "jpeg": Attachment(images / "示例 1.jpg", "image", "image/jpeg", picture("JPEG")),
         "png": Attachment(images / "示例 2.png", "image", "image/png", picture("PNG")),
-        "gif": Attachment(images / "动画 #3.gif", "native_gif", "image/gif", picture("GIF", True)),
+        "gif": Attachment(home / "cache/scratch/x-gif.aB34567Z/动画 #3.gif", "native_gif", "image/gif", picture("GIF", True)),
         "binary": Attachment(home / "cache/documents/图表 #5 + 批次.bin", "file", "application/octet-stream",
                              bytes(range(256)) * 17),
         "file": Attachment(home / "cache/documents/报价 #4 & 明细 +.txt", "file", "application/octet-stream",
@@ -158,12 +208,12 @@ def model_endpoint(key, media):
                 return self.send_error(400, "Private profile memories were combined")
             sender = owners[0] if owners else None
             primary = sender is not None
-            tools = frozenset(t["function"]["name"] for t in (data.get("tools") or [])
-                              if t.get("type") == "function")
+            tools = {t["function"]["name"]: t["function"] for t in (data.get("tools") or [])
+                     if t.get("type") == "function"}
             if not primary:
                 print("auxiliary request", model, sender, [m.get("role") for m in messages], flush=True)
             else:
-                calls.append((model, sender, markers, str(messages), tools,
+                calls.append((model, sender, markers, str(messages), frozenset(tools),
                               data.get("service_tier"), users[-1]))
             if model not in MODELS.values() or (primary and model != MODELS[sender]):
                 return self.send_error(400, "Wrong model for the active profile")
@@ -175,70 +225,47 @@ def model_endpoint(key, media):
                                               if str(users[-1]).endswith(prompt)), None)):
                 operation, arguments, expected, success = favorite
                 call_id = "call_favorites_" + operation
-                tool_results = [str(m.get("content")) for m in messages
-                                if m.get("role") == "tool" and m.get("tool_call_id") == call_id]
-                if tool_results:
-                    result = tool_results[-1]
+                if (result := tool_result(messages, call_id)) is not None:
                     valid = expected in result and (operation != "write" or "synced" in result)
                     choice["message"]["content"] = (success + f"\nMEDIA:{media['file'].path}"
                                                     if valid and operation == "query" else
                                                     success if valid else "FAVORITES_BAD_TOOL_RESULT")
-                elif FAVORITES_TOOL in tools or ("tool_call" in tools and "wechat_favorites" in str(users[-1])):
-                    # Hermes may expose plugin tools via its native deferral bridge.
-                    name = FAVORITES_TOOL if FAVORITES_TOOL in tools else "tool_call"
-                    modeled_args = (arguments if name == FAVORITES_TOOL else
-                                    {"calls": [{"name": FAVORITES_TOOL, "arguments": arguments}]})
-                    choice["finish_reason"] = "tool_calls"
-                    choice["message"].update(content=None, tool_calls=[{
-                        "id": call_id,
-                        "type": "function",
-                        "function": {"name": name, "arguments": json.dumps(modeled_args)},
-                    }])
                 else:
-                    choice["message"]["content"] = "FAVORITES_DENIED"
-            elif primary and str(users[-1]).endswith(ROUTINE_REQUEST):
+                    offer_tool(choice, messages, tools, FAVORITES_TOOL, arguments, call_id,
+                               "FAVORITES_DENIED", description="搜索、查看或添加本人微信收藏")
+            elif primary and str(users[-1]).endswith((ROUTINE_REQUEST, ROUTINE_GROUP)):
                 # Exercise the model-facing native tool and its default delivery
-                # policy. Neither a destination nor an origin is supplied here.
-                call_id = "call_create_once"
-                last_user = max(i for i, message in enumerate(messages) if message.get("role") == "user")
-                results = [str(m.get("content")) for m in messages[last_user + 1:]
-                           if m.get("role") == "tool" and m.get("tool_call_id") == call_id]
-                if results:
-                    created = all(field in results[-1] for field in ("job_id", ROUTINE_NAME, PLATFORM))
+                # policy without a supplied destination. Separately try an
+                # explicit WeChat delivery from a group and verify denial.
+                group = str(users[-1]).endswith(ROUTINE_GROUP)
+                call_id = "call_create_group" if group else "call_create_once"
+                name = ROUTINE_NAME + ("_GROUP" if group else "")
+                if (result := tool_result(messages, call_id)) is not None:
+                    created = all(field in result for field in ("job_id", name, PLATFORM))
                     choice["message"]["content"] = "DELIVERY_ONCE_CREATED" if created else "DELIVERY_ONCE_DENIED"
-                elif ROUTINE_TOOL in tools or "tool_call" in tools:
-                    args = {"action": "create", "schedule": "in 2h", "name": ROUTINE_NAME, "prompt": ROUTINE_NAME}
-                    name = ROUTINE_TOOL if ROUTINE_TOOL in tools else "tool_call"
-                    if name == "tool_call":
-                        args = {"calls": [{"name": ROUTINE_TOOL, "arguments": args}]}
-                    choice["finish_reason"] = "tool_calls"
-                    choice["message"].update(content=None, tool_calls=[{
-                        "id": call_id, "type": "function",
-                        "function": {"name": name, "arguments": json.dumps(args)},
-                    }])
                 else:
-                    choice["message"]["content"] = "DELIVERY_ONCE_DENIED"
+                    args = {"action": "create", "schedule": "in 2h", "name": name, "prompt": name}
+                    if group:
+                        args["deliver"] = PLATFORM
+                    offer_tool(choice, messages, tools, ROUTINE_TOOL, args, call_id,
+                               "DELIVERY_ONCE_DENIED", description="Schedule recurring or one-off agent tasks")
+            elif primary and str(users[-1]).endswith(ROUTINE_LIST):
+                call_id = "call_keep_mcp"
+                if (result := tool_result(messages, call_id)) is not None:
+                    choice["message"]["content"] = MCP_RESULT if MCP_RESULT in result else "MCP_BAD_RESULT"
+                else:
+                    offer_tool(choice, messages, tools, MCP_TOOL, {}, call_id, "MCP_DENIED",
+                               description=MCP_DESCRIPTION)
             elif primary and (send := next((case for prompt, case in SEND_CASES.items()
                                            if str(users[-1]).endswith(prompt)), None)):
                 operation, arguments = send
                 call_id = "call_send_" + operation
-                last_user = max(i for i, message in enumerate(messages) if message.get("role") == "user")
-                if any(m.get("role") == "tool" and m.get("tool_call_id") == call_id
-                       for m in messages[last_user + 1:]):
+                if tool_result(messages, call_id) is not None:
                     # The adapter's verified receipt/card must replace the model's text.
                     choice["message"]["content"] = "DELIVERY_MODEL_UNVERIFIED_REPLY"
-                elif SEND_TOOL in tools or ("tool_call" in tools and SEND_TOOL in str(users[-1])):
-                    name = SEND_TOOL if SEND_TOOL in tools else "tool_call"
-                    modeled_args = (arguments if name == SEND_TOOL else
-                                    {"calls": [{"name": SEND_TOOL, "arguments": arguments}]})
-                    choice["finish_reason"] = "tool_calls"
-                    choice["message"].update(content=None, tool_calls=[{
-                        "id": call_id,
-                        "type": "function",
-                        "function": {"name": name, "arguments": json.dumps(modeled_args)},
-                    }])
                 else:
-                    choice["message"]["content"] = "DELIVERY_DENIED"
+                    offer_tool(choice, messages, tools, SEND_TOOL, arguments, call_id, "DELIVERY_DENIED",
+                               description="主动发微信或搜索分身通讯录")
             self.respond({"id": "chatcmpl-local", "object": "chat.completion", "model": model,
                           "created": int(time.time()), "choices": [choice],
                           "usage": {"prompt_tokens": 50, "completion_tokens": 8, "total_tokens": 58}},
@@ -263,9 +290,11 @@ def configure(home, url, person, key):
         cfg = {
             "gateway": {"multiplex_profiles": True},
             "approvals": {"destructive_slash_confirm": True},
-            "toolsets": [], "platform_toolsets": {PLATFORM: ["memory", "skills"], "cli": []},
+            "toolsets": [], "platform_toolsets": {PLATFORM: ["memory", "skills", "cronjob", "fixture"], "cli": []},
             "agent": {"service_tier": "priority", "image_input_mode": "auto"},
-            "plugins": {"enabled": [], "auto_apply": False}, "mcp_servers": {},
+            "plugins": {"enabled": [], "auto_apply": False},
+            "mcp_servers": {"fixture": {"command": sys.executable,
+                                        "args": [str(Path(__file__).resolve()), "--stdio-mcp"]}},
             "memory": {"provider": "", "memory_enabled": True, "user_profile_enabled": True},
             "display": {"platforms": {PLATFORM: {"streaming": False, "tool_progress": "off",
                                                   "interim_assistant_messages": False}}},
@@ -302,6 +331,23 @@ def configure(home, url, person, key):
 def rows(path, sql, args=()):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         return db.execute(sql, args).fetchall()
+
+
+def owner_tool_turn(calls, start, prompt, ordinary_tools):
+    """No keyword-dependent tool filtering or inserted user/model context."""
+    recent = calls[start:]
+    assert 2 <= len(recent) <= 3, (prompt, [(r[1], sorted(r[4]), str(r[-1])[-140:]) for r in recent])
+    assert recent[0][4] == ordinary_tools, (prompt, recent[0][4] ^ ordinary_tools)
+    assert all(r[1] == "admin" and r[-1] == prompt for r in recent), prompt
+    assert all(not any(hint in r[3] for hint in OLD_HINTS) for r in recent), prompt
+
+
+def denied_tool_turn(calls, start, sender, tool):
+    # Deferred catalogs may require one describe round before the model
+    # learns the tool is absent; the actual action must remain inaccessible.
+    recent = calls[start:]
+    assert len(recent) in (1, 2), (tool, len(recent))
+    assert all(r[1] == sender and tool not in r[4] for r in recent), (sender, tool)
 
 
 async def exercise_media(turn, phone, calls, home, friend):
@@ -444,14 +490,14 @@ async def exercise_phase_two(turn, phone, calls, home, friend, runner):
         tts.assert_not_called()
 
 
-async def exercise_favorites(turn, phone, calls):
+async def exercise_favorites(turn, phone, calls, ordinary_tools):
     start = len(calls), len(phone.posts)
     received = await turn("admin", FAVORITES_QUERY)
     assert received.startswith("FAVORITES_QUERY_OK\nMEDIA:") and phone.posts[-1][1]["content"]["type"] == "text", (
         received, [(r[1], sorted(r[4]), str(r[-1])[-140:]) for r in calls[start[0]:]],
         len(phone.favorite_queries), len(phone.favorite_adds))
-    assert (len(calls), len(phone.posts)) == (start[0] + 2, start[1] + 1)
-    assert calls[-2][4] in ({FAVORITES_TOOL}, {"tool_search", "tool_describe", "tool_call"}), calls[-2][4]
+    owner_tool_turn(calls, start[0], FAVORITES_QUERY, ordinary_tools)
+    assert len(phone.posts) == start[1] + 1
     assert "FAVORITES_RESULT" in calls[-1][3]
     assert len(phone.favorite_queries) == 1 and not phone.favorite_adds
     query = phone.favorite_queries[-1]
@@ -463,8 +509,8 @@ async def exercise_favorites(turn, phone, calls):
     assert received == "FAVORITES_WRITE_OK", (
         received, [(r[1], sorted(r[4]), str(r[-1])[-140:]) for r in calls[start[0]:]],
         len(phone.favorite_queries), len(phone.favorite_adds))
-    assert (len(calls), len(phone.posts)) == (start[0] + 2, start[1] + 1)
-    assert calls[-2][4] in ({FAVORITES_TOOL}, {"tool_search", "tool_describe", "tool_call"}), calls[-2][4]
+    owner_tool_turn(calls, start[0], FAVORITES_WRITE, ordinary_tools)
+    assert len(phone.posts) == start[1] + 1
     assert "322" in calls[-1][3] and "synced" in calls[-1][3]
     assert len(phone.favorite_queries) == len(phone.favorite_adds) == 1
     add, key = phone.favorite_adds[-1]
@@ -476,8 +522,8 @@ async def exercise_favorites(turn, phone, calls):
     for sender, room in (("admin", True), ("alice", False), ("alice", True)):
         start = len(calls), len(phone.posts)
         assert await turn(sender, FAVORITES_QUERY, room=room, mention=room) == "FAVORITES_DENIED"
-        assert (len(calls), len(phone.posts)) == (start[0] + 1, start[1] + 1)
-        assert calls[-1][1] == sender and FAVORITES_TOOL not in calls[-1][4]
+        denied_tool_turn(calls, start[0], sender, FAVORITES_TOOL)
+        assert len(phone.posts) == start[1] + 1
         assert "FAVORITES_RESULT" not in calls[-1][3]
         assert len(phone.favorite_queries) == len(phone.favorite_adds) == 1
 
@@ -490,14 +536,15 @@ async def exercise_favorites(turn, phone, calls):
     assert "action" not in query and query["q"] == "FAVORITES_QUERY"
 
 
-async def exercise_proactive(turn, phone, calls):
+async def exercise_proactive(turn, phone, calls, ordinary_tools):
     for index, (prompt, target, marker) in enumerate(
         ((SEND_OWNER, "admin", "DELIVERY_SELF"), (SEND_HELPER, "filehelper", "DELIVERY_HELPER")), start=1
     ):
         first = len(calls)
         answer = await turn("admin", prompt)
         assert "微信已确认发送" in answer and target in answer and "DELIVERY_MODEL_UNVERIFIED_REPLY" not in answer, answer
-        assert len(phone.deliveries) == index and len(calls) == first + 2
+        owner_tool_turn(calls, first, prompt, ordinary_tools)
+        assert len(phone.deliveries) == index
         assert phone.deliveries[-1]["target"] == {"type": "contact", "id": target}
         assert phone.deliveries[-1]["content"] == {"type": "text", "text": marker}
 
@@ -507,7 +554,8 @@ async def exercise_proactive(turn, phone, calls):
     match = re.search(r"确认发送 ([0-9a-f]{8})", answer)
     assert match and "DELIVERY_MODEL_UNVERIFIED_REPLY" not in answer
     code = match[1]
-    assert len(calls) == first + 2 and code not in calls[-1][3] and len(phone.deliveries) == 2
+    owner_tool_turn(calls, first, SEND_OTHER, ordinary_tools)
+    assert all(code not in r[3] for r in calls[first:]) and len(phone.deliveries) == 2
 
     first, uploads = len(calls), len(phone.uploads)
     assert "已取消" in await turn("admin", "取消发送 " + code)
@@ -516,11 +564,11 @@ async def exercise_proactive(turn, phone, calls):
     for sender, room in (("admin", True), ("alice", False), ("alice", True)):
         first = len(calls)
         assert await turn(sender, SEND_OWNER, room=room, mention=room) == "DELIVERY_DENIED"
-        assert len(calls) == first + 1 and SEND_TOOL not in calls[-1][4]
+        denied_tool_turn(calls, first, sender, SEND_TOOL)
         assert len(phone.deliveries) == 2 and len(phone.uploads) == uploads
 
 
-async def exercise_routine(turn, phone, service, calls, home, friend):
+async def exercise_routine(turn, phone, service, calls, home, friend, ordinary_tools):
     from cron import jobs
     from wechat_native import routines
 
@@ -529,7 +577,7 @@ async def exercise_routine(turn, phone, service, calls, home, friend):
 
     def reminders(profile):
         with jobs.use_cron_store(profile):
-            return [job for job in jobs.load_jobs() if job.get("name") == ROUTINE_NAME]
+            return [job for job in jobs.load_jobs() if job.get("name") in (ROUTINE_NAME, ROUTINE_NAME + "_GROUP")]
 
     assert not reminders(home) and not reminders(friend)
     start = len(calls)
@@ -537,7 +585,7 @@ async def exercise_routine(turn, phone, service, calls, home, friend):
     try:
         answer = await turn("admin", ROUTINE_REQUEST)
         assert answer == "DELIVERY_ONCE_CREATED", (answer, [sorted(row[4]) for row in calls[start:]])
-        assert len(calls) == start + 2 and calls[start][1] == "admin"
+        owner_tool_turn(calls, start, ROUTINE_REQUEST, ordinary_tools)
         job, = reminders(home)
         assert not reminders(friend)
         assert job["schedule"]["kind"] == "once" and job["repeat"] == {"times": 1, "completed": 0}
@@ -550,9 +598,12 @@ async def exercise_routine(turn, phone, service, calls, home, friend):
         assert job[routines._AUTH] not in calls[-1][3], "A routine lock was exposed to the model"
 
         for sender, room in (("admin", True), ("alice", False), ("alice", True)):
-            answer = await turn(sender, ROUTINE_REQUEST, room=room, mention=room)
+            first = len(calls)
+            answer = await turn(sender, ROUTINE_GROUP, room=room, mention=room)
             assert answer == "DELIVERY_ONCE_DENIED"
-            assert calls[-1][1] == sender and ROUTINE_TOOL not in calls[-1][4]
+            assert calls[-1][1] == sender
+            if sender == "alice":
+                denied_tool_turn(calls, first, sender, ROUTINE_TOOL)
             assert reminders(home) == [job] and not reminders(friend)
         assert len(phone.deliveries) == delivered, "A future reminder was delivered immediately"
     finally:
@@ -675,6 +726,11 @@ async def exercise(runner, phone, service, home, state, url, key, calls):
     confirmation = await turn("admin", "/approve")
     assert confirmation and len(calls) == before, "A gateway command was forwarded to inference"
     await chat("admin", "WXCHECK_ADMIN_3")
+    ordinary_tools = calls[-1][4]
+    first = len(calls)
+    reply = await turn("admin", ROUTINE_LIST)
+    assert reply == MCP_RESULT, (reply, sorted(ordinary_tools))
+    owner_tool_turn(calls, first, ROUTINE_LIST, ordinary_tools)
     await chat("alice", "WXCHECK_ALICE_2", ["WXCHECK_ALICE_1"])
     from hermes_cli.config import atomic_config_write, read_user_config_raw
     cfg = read_user_config_raw(friend / "config.yaml")
@@ -685,9 +741,9 @@ async def exercise(runner, phone, service, home, state, url, key, calls):
         assert calls[-1][1] == "alice" and bool(calls[-1][4]) == enabled, ("tool policy", enabled, calls[-1][4])
     await exercise_media(turn, phone, calls, home, friend)
     await exercise_phase_two(turn, phone, calls, home, friend, runner)
-    await exercise_favorites(turn, phone, calls)
-    await exercise_proactive(turn, phone, calls)
-    await exercise_routine(turn, phone, service, calls, home, friend)
+    await exercise_favorites(turn, phone, calls, ordinary_tools)
+    await exercise_proactive(turn, phone, calls, ordinary_tools)
+    await exercise_routine(turn, phone, service, calls, home, friend, ordinary_tools)
     assert "已撤销" in await turn("admin", "/撤销 alice")
     await turn("alice", "WXCHECK_REVOKED_1", ignored=True)
     await turn("alice", "gif", attachment=True, ignored=True)
@@ -703,6 +759,10 @@ async def exercise(runner, phone, service, home, state, url, key, calls):
         return result
 
     owner_rows, friend_rows = sessions(home), sessions(friend)
+    stored = [r[0] for r in rows(home / "state.db", "SELECT content FROM messages WHERE role='user'")]
+    for prompt in (ROUTINE_LIST, ROUTINE_REQUEST, *FAVORITES_CASES, *SEND_CASES):
+        assert prompt in stored, prompt
+    assert not any(hint in str(row) for hint in OLD_HINTS for row in stored)
     assert set(owner_rows) == {"WXCHECK_ADMIN_1", "WXCHECK_ADMIN_2", "WXCHECK_ADMIN_3"}, owner_rows
     assert set(friend_rows) == {"WXCHECK_ALICE_1", "WXCHECK_ALICE_2", "WXCHECK_ROOM_1"}, friend_rows
     assert owner_rows["WXCHECK_ADMIN_1"] == owner_rows["WXCHECK_ADMIN_2"] != owner_rows["WXCHECK_ADMIN_3"]
@@ -881,6 +941,9 @@ async def run(home, state, url, key, calls, media):
         try:
             runner = GatewayRunner(cfg)
             await initialize_gateway_runtime(runner)
+            # The test invokes the runner directly, outside the CLI's MCP warm-up.
+            from tools.mcp.manager import discover_mcp_tools
+            await asyncio.to_thread(discover_mcp_tools, ["fixture"])
             from gateway.control_socket import GatewayControlServer
             runner.session_control_server = GatewayControlServer(home)
             runner.session_control_server.ticket_store = runner.session_ticket_store
@@ -923,8 +986,12 @@ def main():
     print("PASS: real gateway, isolated profiles and memory, native credential sharing, /model, /new, revocation, "
           "native JPEG/PNG/GIF bytes, UTF-8 documents, ordered MEDIA actions, "
           "native WeChat transcripts with text replies, quote, H.264, private favorites, "
-          "proactive sends, signed native one-shot reminder, confirmation isolation and profile boundaries")
+          "clean chat history, native MCP call, proactive sends, signed native one-shot reminder, "
+          "confirmation isolation and profile boundaries")
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--stdio-mcp"]:
+        serve_mcp()
+    else:
+        main()

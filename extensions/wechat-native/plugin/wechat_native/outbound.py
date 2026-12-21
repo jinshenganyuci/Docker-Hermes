@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import hashlib
 import os
 from pathlib import Path
@@ -14,91 +14,72 @@ from urllib.parse import urlsplit
 
 from .phone import PhoneError
 from .private_file import prepare_private_file
-from .transport_media import _PROBE, _mime, _name, _size
+from .transport_media import _PROBE, _mp4, _name, _size
 
 _MAX_PARTS = 10
 _ATTEMPT = re.compile("[a-f0-9]{32}")
-_CACHE = ("cache/images", "cache/documents", "cache/screenshots", "cache/audio",
-          "cache/videos", "image_cache", "document_cache", "audio_cache", "video_cache", "workspace")
 
 
 class Unsendable(Exception):
-    pass
+    """Only fixed, user-safe reasons. Never include an exception, path or URL."""
 
 
-def _roots(home: Path, owner: bool):
-    roots = tuple(home / item for item in _CACHE)
-    return roots + (Path("/workspace"),) if owner else roots
-
-
-def _open_source(path: Path, home: Path, owner: bool):
-    """Do not let a shared process's /tmp or the other profile caches become a file tool."""
-    if not path.is_absolute() or path.resolve(strict=True) != path:
-        raise Unsendable
-    for root in _roots(home, owner):
-        if path.is_relative_to(root):
-            break
+def attachment_hint(exc):
+    if isinstance(exc, Unsendable) and exc.args:
+        reason = exc.args[0]
+    elif isinstance(exc, FileNotFoundError):
+        reason = "文件已不存在，请重新生成后发送。"
+    elif isinstance(exc, IsADirectoryError):
+        reason = "请选择可读取的普通文件。"
+    elif isinstance(exc, PermissionError):
+        reason = "无法读取附件或写入私有缓存，请检查文件权限。"
+    elif isinstance(exc, PhoneError) and exc.code == "media_too_large":
+        reason = "文件长度超过手机端支持的传输范围。"
+    elif isinstance(exc, PhoneError) and exc.code == "invalid_media":
+        reason = "文件为空或文件名不受支持。"
     else:
-        raise Unsendable
-    relative = path.relative_to(root)
-    if not relative.parts or any(p.startswith(".") for p in relative.parts):
-        raise Unsendable
-    # Pin every component during traversal. A rename to a symlink between
-    # Hermes' path validation and the copy must not open a different tree.
-    dfd = os.open("/", os.O_DIRECTORY | os.O_RDONLY)
-    try:
-        for part in path.parent.parts[1:]:
-            child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=dfd)
-            os.close(dfd)
-            dfd = child
-        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dfd)
-    finally:
-        os.close(dfd)
-    return os.fdopen(fd, "rb")
+        reason = "无法完成附件预处理，请稍后重试。"
+    return "附件未发送。" + reason
+
+
+@contextmanager
+def _source(path, home, owner):
+    """Use the path supplied by Hermes. Only friend agents share a restricted profile."""
+    path = path.expanduser()
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise Unsendable("请选择可读取的普通文件。")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise Unsendable("请选择可读取的普通文件。")
+        # Resolve the open descriptor on Linux, including symlinked parents.
+        fd = Path(f"/proc/self/fd/{stream.fileno()}")
+        opened = (fd if fd.is_symlink() else path).resolve(strict=True)
+        private = [home / "wechat-native-private"]
+        private.extend(Path(os.environ[key]).resolve() for key in ("WN_DEVICE", "WN_STATE") if os.getenv(key))
+        if any(opened.is_relative_to(root) for root in private):
+            raise Unsendable("微信通道的凭据和内部账本不能作为附件发送。")
+        if not owner:
+            # Friend profiles run under the same UID. A link to another profile's
+            # inode cannot establish ownership of its contents.
+            if not opened.is_relative_to(home) or info.st_nlink > 1:
+                raise Unsendable("无法确认附件属于当前好友。")
+            if opened.relative_to(home).parts[0] in ("memories", "sessions", "auth.json", ".env", "config.yaml"):
+                raise Unsendable("不能把智能体的记忆或配置作为附件发送。")
+        yield stream, info
 
 
 def _type(path: Path, head: bytes, document: bool, image: bool):
-    suffix = path.suffix.lower()
-    if not document and not image and suffix == ".mp4":
-        _mime("video", head)
-        return "video"
-    if head.startswith((b"GIF87a", b"GIF89a")) or suffix == ".gif":
-        if not head.startswith((b"GIF87a", b"GIF89a")):
-            raise Unsendable
+    # Only nominate a presentation. The phone inspects the complete, hashed
+    # original before any action exists and can return it as a plain file.
+    if head.startswith((b"GIF87a", b"GIF89a")):
         return "native_gif"
-    if not document and (image or suffix in (".jpg", ".jpeg", ".png")):
-        if not head.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")):
-            raise Unsendable
-        return "image"
+    if not document:
+        if head.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")):
+            return "image"
+        if not image and path.suffix.lower() == ".mp4" and _mp4(head):
+            return "video"
     return "file"
-
-
-def _check_snapshot(path, kind):
-    if kind in ("file", "video"):
-        return
-    from PIL import Image
-
-    try:
-        with Image.open(path, formats=["GIF"] if kind == "native_gif" else ["JPEG", "PNG"]) as pic:
-            if pic.width * pic.height > 12_000_000:
-                raise Unsendable
-            if kind == "native_gif":
-                if max(pic.size) > 1024 or not pic.is_animated:
-                    raise Unsendable
-                pixels = duration = 0
-                for i in range(241):
-                    try:
-                        pic.seek(i)
-                    except EOFError:
-                        break
-                    pixels += pic.width * pic.height
-                    duration += pic.info.get("duration", 0)
-                    if i == 240 or pixels > 16_000_000 or duration > 60000:
-                        raise Unsendable
-            else:
-                pic.verify()
-    except (Image.DecompressionBombError, SyntaxError, EOFError) as exc:
-        raise Unsendable from exc
 
 
 def _copy(source, target, info):
@@ -107,11 +88,11 @@ def _copy(source, target, info):
         prepare_private_file(dest.fileno())
         while block := source.read(1 << 18):
             if dest.tell() + len(block) > info.st_size:
-                raise Unsendable
+                raise Unsendable("复制期间文件发生变化，请等待生成完成后重试。")
             dest.write(block)
             digest.update(block)
         if dest.tell() != info.st_size or os.fstat(source.fileno()).st_ctime_ns != info.st_ctime_ns:
-            raise Unsendable
+            raise Unsendable("复制期间文件发生变化，请等待生成完成后重试。")
         dest.flush()
         os.fsync(dest.fileno())
     return digest.hexdigest()
@@ -146,11 +127,7 @@ class Spool:
 
     def snapshot(self, path, home, owner, *, filename=None, document=False, image=False):
         name = _name(filename or path.name)
-        with _open_source(path, home, owner) as source:
-            info = os.fstat(source.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or info.st_uid != os.geteuid() or info.st_mode & 0o022):
-                raise Unsendable
+        with _source(path, home, owner) as (source, info):
             kind = _type(Path(name), source.read(_PROBE), document, image)
             source.seek(0)
             _size(kind, info.st_size)
@@ -158,12 +135,11 @@ class Spool:
             aux = self.root.stat()
             if (aux.st_mode & 0o077 or aux.st_uid != os.geteuid()
                     or self.root.resolve(strict=True) != self.root):
-                raise Unsendable
+                raise Unsendable("附件私有缓存的目录权限或属主不安全。")
             target = self.root / secrets.token_hex(16) / name
             target.parent.mkdir(mode=0o700)
             try:
                 digest = _copy(source, target, info)
-                _check_snapshot(target, kind)
                 for directory in (target.parent, self.root):
                     fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
                     try:
@@ -232,21 +208,16 @@ async def stage_response(service, ticket, event, extracted, content, *, quote=Fa
             try:
                 if remote:
                     if urlsplit(ref).scheme != "https":
-                        raise Unsendable
+                        raise Unsendable("远程图片只支持 HTTPS 地址。")
                     ext = Path(urlsplit(ref).path).suffix.lower()
-                    ref = await cache_image_from_url(ref, ext if ext in (".jpeg", ".jpg", ".png", ".gif") else ".jpg", 0)
+                    ref = await cache_image_from_url(ref, ext if re.fullmatch(r"\.[a-z0-9]+", ext) else ".jpg", 0)
                 item = await _snapshot(service.spool, Path(ref), home, ticket.owner,
                                        filename=display.get(ref), image=remote,
                                        document=as_document)
                 parts.append(item)
                 staged.append(Path(item["path"]))
             except Exception as exc:
-                if isinstance(exc, PhoneError) and exc.code == "media_too_large":
-                    hint = "附件未发送。普通文件和图片上限 32 MiB，原生 GIF 上限 5 MiB，视频上限 128 MiB。"
-                elif not as_document and Path(ref).suffix.lower() == ".mp4":
-                    hint = "视频未发送。请检查文件权限和格式，微信视频需要 H.264 编码的 MP4 文件。"
-                else:
-                    hint = "附件未发送。请检查文件权限、格式和大小，GIF 需要包含可播放的多帧动画。"
+                hint = attachment_hint(exc)
                 parts.append(dict(type="text", text=hint))
         # Once the worker thread owns the batch, cancellation must never delete
         # bytes that may already be referenced by a committed SQLite transaction.

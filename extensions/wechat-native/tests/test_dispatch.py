@@ -188,8 +188,39 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 2)
         self.assertTrue(Path(part["path"]).exists())
 
+    def test_approved_original_can_arrive_as_file_only_once(self):
+        path = self.home / "旅行.mp4"
+        path.write_bytes(b"\x00\x00\x00\x10ftypisom" + bytes(4))
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.phone.upload_media.return_value = dict(type="file", sha256=digest, media_id="media")
+        args = dict(media=[path], text="", target="friend", confirmation="f" * 64)
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+            for _ in range(2):
+                self.assertEqual(self.send(**args)["state"], "sent")
+        self.phone.upload_media.assert_called_once()
+        self.assertEqual(self.phone.upload_media.call_args.args[1], "video")
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][1]["content"], self.phone.upload_media.return_value)
+
+    def test_transfer_time_does_not_spend_the_receipt_budget(self):
+        path = self.home / "large.bin"
+        path.write_bytes(b"payload")
+        with patch.object(dispatch.time, "monotonic", return_value=100) as clock:
+            def transfer(*args, sha256, cancelled, **kwargs):
+                clock.return_value += 45
+                self.assertFalse(cancelled())
+                return dict(type="file", sha256=sha256, media_id="original")
+            self.phone.upload_media.side_effect = transfer
+            self.assertEqual(self.send(media=[path], text="")["state"], "sent")
+        self.assertEqual(len(self.sent), 1)
+
     def test_role_revoked_before_post_and_unapproved_path(self):
-        self.assertEqual(self.send(media=[self.key])["state"], "failed")
+        for path in (self.key, self.state / "grants.sqlite", self.home / "wechat-native-private/credentials.json"):
+            path.parent.mkdir(exist_ok=True)
+            if not path.exists():
+                path.write_text("private fixture")
+            self.assertEqual(self.send(media=[path])["state"], "failed")
+        self.phone.upload_media.assert_not_called()
         count = iter([True, True, False])
         self.assertEqual(self.send(live=lambda: next(count))["state"], "denied")
         self.assertFalse(self.sent)

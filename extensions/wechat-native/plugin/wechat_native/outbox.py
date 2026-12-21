@@ -93,7 +93,7 @@ class Upload:
                                          upload_id=row["upload_id"], checkpoint=checkpoint,
                                          cancelled=cancelled)
             if (not isinstance(content, dict) or content.keys() != {"type", "media_id", "sha256"}
-                    or content["type"] != row["kind"] or content["sha256"] != row["sha256"]
+                    or content["type"] not in (row["kind"], "file") or content["sha256"] != row["sha256"]
                     or not isinstance(content["media_id"], str) or not content["media_id"]):
                 raise PhoneError(0, "invalid_upload_receipt")
             return content

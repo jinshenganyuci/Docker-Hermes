@@ -207,9 +207,14 @@ class InboundTests(unittest.TestCase):
                 self.assertEqual(Path(msg.media_urls[0]).read_bytes(), payload)
                 self.assertIn("not inlined", GatewayRunner._prepend_inbound_document_notes(msg, msg.text))
 
-    def test_bad_decodes_and_still_gifs_never_reach_vision(self):
+    def test_still_gif_keeps_its_original_bytes(self):
+        self.event["data"]["kind"] = "native_gif"
+        self.name, self.payload, self.mime = "test.gif", picture("GIF"), "image/gif"
+        self.assertEqual(Path(self.prepare().media_urls[0]).read_bytes(), self.payload)
+
+    def test_bad_decodes_never_reach_vision(self):
         for fmt, kind, payload in (("png", "image", b"\x89PNG\r\n\x1a\ninvalid"),
-                                   ("jpeg", "image", picture("PNG")), ("gif", "native_gif", picture("GIF"))):
+                                   ("jpeg", "image", picture("PNG")), ("gif", "native_gif", b"GIF89a")):
             with self.subTest(fmt=fmt):
                 self.event["data"]["kind"] = kind
                 self.name, self.payload, self.mime = f"test.{fmt}", payload, "image/" + fmt

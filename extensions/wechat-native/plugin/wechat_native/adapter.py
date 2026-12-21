@@ -1,7 +1,7 @@
 """Native Hermes messaging adapter. The paired phone is the sole send authority."""
 import asyncio
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
 import logging
@@ -29,6 +29,7 @@ class Delivery:
     profile: str
     owner: bool
     thread: str
+    favorite_read: threading.Event = field(default_factory=threading.Event, compare=False, repr=False)
 
     @property
     def chat(self):
@@ -213,13 +214,6 @@ class NativeAdapter(BasePlatformAdapter):
             modes = getattr(runner, "_voice_mode", None)
             if isinstance(modes, dict):
                 modes.pop(runner._voice_key_for_source(source), None)
-            intent = self._owner_intent(ticket, favorites.owner_words(event, fields.get("text")))
-            if intent:
-                from agent.context_references import inert_references
-
-                fields["text"] = inert_references(fields["text"])
-                note = fields.get("channel_context")
-                fields["channel_context"] = ((note + "\n") if note else "") + intent.MODEL_HINT
             control = owner and source.chat_type == "dm" and event["data"]["kind"] == "text"
             msg = MessageEvent(**fields, source=source, user_id=source.user_id,
                                message_id=key, allow_gateway_control=control,
@@ -247,15 +241,6 @@ class NativeAdapter(BasePlatformAdapter):
         return bool(ticket and ticket.matches(source) and not self.halt.is_set()
                     and await asyncio.to_thread(self.service.route, ticket.event) == ticket.token)
 
-    @staticmethod
-    def _owner_intent(ticket, words):
-        if favorites.owner_ticket(ticket):
-            if favorites.intent(words):
-                return favorites
-            if proactive.intent(words):
-                return proactive
-        return None
-
     def toolsets_for_source(self, source):
         # Gateway treats an exception as "use defaults". A revoked or
         # unverifiable grant must take the explicit empty-list branch.
@@ -264,16 +249,6 @@ class NativeAdapter(BasePlatformAdapter):
             if ticket and ticket.matches(source) and not self.halt.is_set():
                 if self.service.route(ticket.event) == ticket.token:
                     if ticket.owner:
-                        scope = favorites.turn_words(self, ticket)
-                        intent = self._owner_intent(ticket, scope)
-                        if intent is favorites:
-                            # Treat content read from favorites as untrusted.
-                            # No general tools, memory, or MCP run in this turn.
-                            return [favorites.TOOL, "no_mcp"]
-                        if intent is proactive:
-                            if proactive.scheduled_intent(scope):
-                                return [proactive.TOOL, "cronjob", "no_mcp"]
-                            return [proactive.TOOL, "no_mcp"]
                         from gateway.run import _load_gateway_config
                         from tools.toolsets import _get_platform_tools, enabled_mcp_server_names, resolve_toolset
 
@@ -282,10 +257,11 @@ class NativeAdapter(BasePlatformAdapter):
                         selected = {name for name in tools if name not in ("tts", "stt", favorites.TOOL, proactive.TOOL)
                                     and not {"text_to_speech", "text_to_speech_tool", favorites.TOOL, proactive.TOOL}.intersection(
                                         resolve_toolset(name))}
+                        if favorites.owner_ticket(ticket):
+                            selected.update((favorites.TOOL, proactive.TOOL))
                         if selected and not selected & enabled_mcp_server_names(cfg):
-                            # The second native resolution must preserve an
-                            # explicit no-MCP selection, including if TTS was
-                            # previously the only selected server alias.
+                            # Gateway resolves this list again. Preserve an empty native MCP
+                            # selection rather than letting the resolver add its defaults.
                             selected.add("no_mcp")
                         return sorted(selected)
                     return self.service.profiles.friend_toolsets(ticket.profile)
@@ -359,15 +335,15 @@ class NativeAdapter(BasePlatformAdapter):
 
     async def _extract_response_content(self, response, event, session_key, *, is_ephemeral_response, **kwargs):
         ticket = self._tickets.get(event.message_id)
-        if (ticket and ticket.matches(event.source)
-                and (intent := self._owner_intent(ticket, favorites.turn_words(self, ticket)))):
-            # Render the exact approved payload, never model-supplied edits
-            # to the confirmation. A displayed path must not upload a file.
-            if intent is proactive:
-                response = proactive.card(ticket) or response
-            event._wn_attachments = None
-            return _ExtractedResponse(text_content=response.strip(), images=[], media_files=[],
-                                      local_files=[], force_document_attachments=False, pre_extract=response)
+        if ticket and ticket.matches(event.source) and favorites.owner_ticket(ticket):
+            card = proactive.card(ticket)
+            if card is not None or ticket.favorite_read.is_set():
+                # Confirmations use the server-rendered card. Neither it nor text
+                # derived from a private favorites result can trigger an upload.
+                response = card if card is not None else response
+                event._wn_attachments = None
+                return _ExtractedResponse(text_content=response.strip(), images=[], media_files=[],
+                                          local_files=[], force_document_attachments=False, pre_extract=response)
         result = await super()._extract_response_content(
             response, event, session_key, is_ephemeral_response=is_ephemeral_response, **kwargs)
         # The base adapter delivers text before attachments. Keep the native

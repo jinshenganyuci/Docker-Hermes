@@ -1,10 +1,12 @@
 """Owner authorization and favorite wire-contract edges."""
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
+import sys
 from types import SimpleNamespace
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from wechat_native import favorites
 from wechat_native.phone import PhoneError
@@ -143,3 +145,29 @@ class FavoritesTest(unittest.TestCase):
         finally:
             favorites.end_turn(scope)
         self.phone.favorites_query.assert_not_called()
+
+    def test_actual_private_reads_are_marked_and_return_only_data(self):
+        origin = event(text="查一下微信收藏 P3")
+        identity = origin["event_id"]
+        ticket = SimpleNamespace(event=origin, token=self.service.route(origin), owner=True, profile="default",
+                                 thread="private", favorite_read=threading.Event())
+        adapter = SimpleNamespace(halt=threading.Event(), service=self.service, _tickets={identity: ticket})
+        home = Path("/tmp/wn-check")
+        self.service.profiles.path.return_value = home
+        env = {"PLATFORM": "wechat_native", "USER_ID": "owner", "ACTOR_ID": "owner", "CHAT_ID": "owner",
+               "CHAT_TYPE": "dm", "THREAD_ID": "private", "MESSAGE_ID": identity, "PROFILE": "default"}
+        modules = {"agent.delegation_context": SimpleNamespace(is_delegated_child_context=lambda: False),
+                   "gateway.session_context": SimpleNamespace(
+                       bound_session_env=lambda k: env[k.removeprefix("HERMES_SESSION_")]),
+                   "hermes_constants": SimpleNamespace(get_hermes_home=lambda: home)}
+        scope = favorites.begin_turn(adapter, ticket, None)
+        try:
+            with patch.dict(sys.modules, modules):
+                args = {"action": "search", "q": "P3"}
+                result = json.loads(favorites._tool(args))
+                self.assertEqual(set(result), {"items"})
+                self.assertEqual(result["items"][0]["text"], "样本文字")
+                self.assertTrue(ticket.favorite_read.is_set())
+                self.phone.favorites_query.assert_called_once()
+        finally:
+            favorites.end_turn(scope)

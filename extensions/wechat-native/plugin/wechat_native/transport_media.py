@@ -20,16 +20,14 @@ from .private_file import prepare_private_file
 _CHUNK = 1 << 20
 _READ = 128 << 10
 _RECOVERIES = 2
-_LIMIT = {"file": 32 << 20, "image": 32 << 20, "native_gif": 5 << 20,
-          "video": 128 << 20}
+# The Android handoff stores an attachment length as a signed Java int.
+_MAX_LENGTH = (1 << 31) - 1
 _MIME = {"file": ("application/octet-stream", "application/pdf", "text/plain"),
          "image": ("image/jpeg", "image/png"), "native_gif": ("image/gif",),
          "video": ("video/mp4",)}
 _SUFFIX = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
            "video/mp4": ".mp4"}
-_PROBE = 4096 + 16  # Largest supported MP4 ftyp box plus its extended header.
-_BRANDS = {b"isom", b"mp41", b"mp42", b"avc1", b"M4V ", b"MSNV",
-           *(f"iso{i}".encode() for i in range(2, 10))}
+_PROBE = 24  # MP4 extended header, major brand and version.
 _UNAVAILABLE = {"pending": "media_pending", "thumbnail": "thumbnail_only",
                 "unavailable": "media_unavailable", "too_large": "media_too_large"}
 
@@ -43,7 +41,7 @@ def _name(name):
 
 def _size(kind, size):
     _require(type(size) is int and size > 0, "invalid_media")
-    if size > _LIMIT[kind]:
+    if size > _MAX_LENGTH:
         raise PhoneError(413, "media_too_large")
 
 
@@ -55,17 +53,16 @@ def _check_clip(capability, mime, size):
 
 
 def _mp4(magic):
-    # The phone validates track codecs, sample tables, frame counts and times.
-    # Here reject a missing/truncated ftyp box or an incompatible container.
+    # Only check the leading brand. The phone streams the complete ftyp and
+    # sample tables, including those in files whose moov box follows mdat.
     if magic[4:8] != b"ftyp":
         return False
     end = int.from_bytes(magic[:4], "big")
     start = 8
     if end == 1:
         start, end = 16, int.from_bytes(magic[8:16], "big")
-    if end > len(magic) or not 8 <= end - start <= 4096 or end % 4:
-        return False
-    return any(magic[i:i + 4] in _BRANDS for i in range(start, end, 4) if i != start + 4)
+    return (len(magic) >= start + 8 and end >= start + 8 and end % 4 == 0
+            and magic[start:start + 4] != b"qt  ")
 
 
 def _mime(kind, magic):
@@ -111,7 +108,16 @@ def _transient(exc):
 def _transfer(phone, source, size, upload_id, checkpoint, cancelled, declaration):
     """Resume only at a server-confirmed durable offset, including after lost PATCH replies."""
     if upload_id is None:
-        created = phone._json("POST", "uploads", expected=201, body=declaration)
+        try:
+            created = phone._json("POST", "uploads", expected=201, body=declaration)
+        except PhoneError as exc:
+            # The server explicitly rejected the declaration before allocating
+            # a handle. Never apply this branch to a chunk, completion or send.
+            if (exc.status, exc.code) != (422, "invalid_media") or declaration["kind"] == "file":
+                raise
+            _check_cancel(cancelled)
+            declaration = dict(declaration, kind="file", mime_type="application/octet-stream")
+            created = phone._json("POST", "uploads", expected=201, body=declaration)
         _require(type(created.get("offset")) is int and created["offset"] == 0)
         upload_id = created.get("upload_id")
         _require(isinstance(upload_id, str) and re.fullmatch("u_[0-9a-f]{32}", upload_id))
@@ -145,16 +151,20 @@ def _transfer(phone, source, size, upload_id, checkpoint, cancelled, declaration
             time.sleep(0.2 * recoveries)
     _check_cancel(cancelled)
     # The server can re-open this same completed upload by its original ID.
-    obj = phone._json("POST", path + "/complete")
-    _reference(obj, declaration["kind"])
-    _require(obj["media_id"] == "m_" + upload_id[2:]
-             and all(obj[k] == declaration[k] for k in ("bytes", "mime_type", "sha256"))
-             and obj.get("filename", declaration["filename"]) == declaration["filename"], "invalid_media")
-    return {"type": obj["kind"], "media_id": obj["media_id"], "sha256": obj["sha256"]}
+    obj = phone._json("POST", path + "/complete", timeout=120)
+    kind, mime = declaration["kind"], declaration["mime_type"]
+    if obj.get("kind") == "file" and kind != "file":
+        # One-way fallback during upload, before an action exists. The same
+        # immutable bytes, name and handle must survive receipt loss and resume.
+        kind, mime = "file", "application/octet-stream"
+    _reference(obj, kind)
+    _require(obj["media_id"] == "m_" + upload_id[2:] and obj["mime_type"] == mime
+             and all(obj.get(k) == declaration[k] for k in ("bytes", "sha256", "filename")), "invalid_media")
+    return {"type": kind, "media_id": obj["media_id"], "sha256": obj["sha256"]}
 
 
 def upload(phone: Phone, path, kind, filename, sha256, upload_id, checkpoint, cancelled):
-    _require(isinstance(kind, str) and kind in _LIMIT, "invalid_media")
+    _require(isinstance(kind, str) and kind in _MIME, "invalid_media")
     _check_cancel(cancelled)
     path = Path(path)
     filename = _name(path.name if filename is None else filename)
@@ -165,8 +175,13 @@ def upload(phone: Phone, path, kind, filename, sha256, upload_id, checkpoint, ca
             _require(stat.S_ISREG(info.st_mode), "invalid_media")
             _size(kind, info.st_size)
             mime = _mime(kind, source.read(_PROBE))
-            if kind == "video":
-                _check_clip(phone.require_capability(kind, "send"), mime, info.st_size)
+            if kind == "video" and upload_id is None:
+                try:
+                    _check_clip(phone.require_capability(kind, "send"), mime, info.st_size)
+                except PhoneError as exc:
+                    if exc.code not in ("unsupported_capability", "media_too_large"):
+                        raise
+                    kind, mime = "file", "application/octet-stream"
             source.seek(0)
             digest = hashlib.sha256()
             remaining = info.st_size
@@ -256,7 +271,7 @@ def fetch(phone: Phone, event, directory):
              and _action_id(event.get("event_id")), "invalid_event")
     phone._check(event.get("binding"))
     kind = event["data"].get("kind")
-    _require(isinstance(kind, str) and kind in _LIMIT, "invalid_event")
+    _require(isinstance(kind, str) and kind in _MIME, "invalid_event")
     event_id = event["event_id"]
     capability = phone.require_capability(kind, "receive") if kind == "video" else None
     try:
@@ -268,6 +283,12 @@ def fetch(phone: Phone, event, directory):
             raise PhoneError(0, _UNAVAILABLE[state])
         _require(state == "ready")
         _reference(obj, kind)
+        # Apply the gateway's own download budget before writing an inbound file.
+        from gateway.platforms.base import validate_inbound_media_size
+        try:
+            validate_inbound_media_size(obj["bytes"])
+        except ValueError:
+            raise PhoneError(413, "media_too_large") from None
         if capability is not None:
             _check_clip(capability, obj["mime_type"], obj["bytes"])
         _name(obj.get("filename"))

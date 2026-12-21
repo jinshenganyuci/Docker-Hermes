@@ -97,16 +97,12 @@ def _check_image(path, kind, mime):
         # Decode without rewriting. Hermes receives the original bytes, with
         # every GIF frame and its duration intact.
         with Image.open(path, formats=[allowed[mime]]) as image:
-            if image.width * image.height > 12_000_000:
-                raise ValueError
             image.load()
-            if kind == "native_gif":
-                if max(image.size) > 1024 or not image.is_animated:
-                    raise ValueError
+            if kind == "native_gif" and image.is_animated:
                 image.seek(1)
                 image.load()
     except (OSError, EOFError, SyntaxError, ValueError, Image.DecompressionBombError):
-        raise InboundError("微信动图无法播放或缺少动画帧。请重新发送 GIF 原件。" if kind == "native_gif"
+        raise InboundError("微信 GIF 无法解码。请重新发送 GIF 原件。" if kind == "native_gif"
                            else "微信图片无法解码，请重新发送 JPEG 或 PNG 原图。") from None
 
 

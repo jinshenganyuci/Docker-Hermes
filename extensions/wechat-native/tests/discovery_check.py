@@ -52,7 +52,7 @@ def check(mode):
         assert bool(registry.get_toolset_for_tool('wechat_send')) == active, mode
         for name in ('pre_llm_call', 'transform_llm_output'):
             callbacks = [c for c in iter_hook_callbacks(name) if 'wechat_native' in c.__module__]
-            assert len(callbacks) == int(active), (mode, name)
+            assert len(callbacks) == int(active and name == 'transform_llm_output'), (mode, name)
         assert not list(state.iterdir()), 'Discovery must not start the worker'
         print('PASS native plugin discovery', mode)
 

@@ -95,23 +95,70 @@ class FinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.final.reset(marker)
 
-    def test_admin_keeps_native_selection_except_speech_and_revoked_grant_gets_no_tools(self):
-        ticket = replace(self.ticket, owner=True)
+    def owner_ticket(self, words, *, group=False):
+        event = Synthetic().message("alice", words, room=group, mention=group)
+        ticket = replace(self.ticket, event=event, owner=True, profile="default", favorite_read=threading.Event())
+        source = SimpleNamespace(**{**vars(self.source), "profile": "default", "chat_id": ticket.chat,
+                                    "chat_type": "group" if group else "dm"})
         self.adapter._tickets["e1"] = ticket
         self.adapter.service.route.return_value = ticket.token
         self.adapter.service.profiles.path.return_value = Path("/tmp/wn-check/default")
+        return ticket, source
+
+    def test_admin_keeps_native_tools_and_mcp_independent_of_message_text(self):
+        native = {"memory", "web", "cronjob", "office", "tts", "stt", "synth-alias"}
+        extended = {"wechat_favorites", "wechat_send"}
         with (patch("gateway.run._load_gateway_config", return_value={"fixture": "native"}) as cfg,
-              patch("tools.toolsets._get_platform_tools",
-                    return_value={"memory", "web", "tts", "synth-alias"}) as selected,
-              patch("tools.toolsets.enabled_mcp_server_names", return_value={"office"}),
+              patch("tools.toolsets._get_platform_tools", return_value=native) as selected,
+              patch("tools.toolsets.enabled_mcp_server_names", return_value={"office", "other"}),
               patch("tools.toolsets.resolve_toolset",
                     side_effect=lambda name: ["text_to_speech"] if name == "synth-alias" else [])):
-            self.assertEqual(self.adapter.toolsets_for_source(self.source), ["memory", "no_mcp", "web"])
-            cfg.assert_called_once_with(Path("/tmp/wn-check/default/config.yaml"))
-            selected.assert_called_once_with({"fixture": "native"}, "wechat_native")
+            keep = {"memory", "web", "cronjob", "office"}
+            for words in ("你好", "定时任务有哪些", "查一下微信收藏", "帮我给小李发微信"):
+                with self.subTest(words=words):
+                    _, source = self.owner_ticket(words)
+                    self.assertEqual(self.adapter.toolsets_for_source(source), sorted(keep | extended))
+            cfg.assert_called_with(Path("/tmp/wn-check/default/config.yaml"))
+            selected.assert_called_with({"fixture": "native"}, "wechat_native")
+
+            _, source = self.owner_ticket("查微信收藏", group=True)
+            selected.return_value = native | extended
+            self.assertEqual(self.adapter.toolsets_for_source(source), sorted(keep))
+
+            _, source = self.owner_ticket("查微信收藏")
+            selected.return_value = set()
+            self.assertEqual(self.adapter.toolsets_for_source(source), sorted(extended | {"no_mcp"}))
             self.adapter.service.route.return_value = None
-            self.assertEqual(self.adapter.toolsets_for_source(self.source), [])
-            cfg.assert_called_once()
+            self.assertEqual(self.adapter.toolsets_for_source(source), [])
+
+    async def test_only_actual_confirmation_or_favorites_read_bypasses_media_extraction(self):
+        from gateway.platforms.base import BasePlatformAdapter, _ExtractedResponse
+
+        ticket, source = self.owner_ticket("有哪些定时任务，顺便发我 GIF")
+        event = SimpleNamespace(source=source, message_id="e1")
+        media = [("/tmp/wn-check/clip.gif", False)]
+        native = _ExtractedResponse(text_content="这里是 GIF", images=[], media_files=media,
+                                    local_files=[], force_document_attachments=False, pre_extract="reply")
+        with (patch.object(BasePlatformAdapter, "_extract_response_content", AsyncMock(return_value=native)) as extract,
+              patch("wechat_native.proactive.card", return_value=None) as card):
+            result = await self.adapter._extract_response_content("reply", event, "s", is_ephemeral_response=False)
+            self.assertIs(result, native)
+            self.assertIs(event._wn_attachments, native)
+            extract.assert_awaited_once()
+
+            ticket.favorite_read.set()
+            result = await self.adapter._extract_response_content("MEDIA:/visible.txt", event, "s",
+                                                                   is_ephemeral_response=False)
+            self.assertEqual(result.text_content, "MEDIA:/visible.txt")
+            self.assertEqual(result.media_files, [])
+            self.assertIsNone(event._wn_attachments)
+
+            card.return_value = "确认单\nMEDIA:/visible.txt"
+            result = await self.adapter._extract_response_content("model pretends it sent", event, "s",
+                                                                   is_ephemeral_response=False)
+            self.assertEqual(result.text_content, card.return_value)
+            self.assertEqual(result.media_files, [])
+            extract.assert_awaited_once()
 
 
 @unittest.skipUnless(os.getenv("WECHAT_NATIVE_TEST_HERMES") == "1" and
