@@ -35,7 +35,7 @@ docker compose exec -T hermes cat /opt/hermes/.wechat-native-builtin  # 应输�
 
 会话可以自动归入微信项目。聊天过程提示由原有管理页控制，单聊的原生“正在输入”需要手机端 Hook 和守护进程均支持 0.9.0。升级容器不会更新手机端。
 
-0.10.0 支持桌面和网页端的主动发送确认。可选的 stdio MCP 只创建草稿。默认仅允许向本人和文件传输助手主动发送。向好友或群主动发送需要主档案和当前手机配对分别授权，每次发送仍需确认。手机端外发开关需要新版守护进程和独立面板，群内原生 @ 还需要新版 Hook。详见[本次锁定版本的说明](https://github.com/jinshenganyuci/WeChat-Native/blob/2c1aae619230732765ebb8eff58f70b79cd5a8c8/extensions/wechat-native/README.md)。
+0.10.0 支持桌面和网页端的主动发送确认。可选的 stdio MCP 只创建草稿。默认仅允许向本人和文件传输助手主动发送。向好友或群主动发送需要主档案和当前手机配对分别授权，每次发送仍需确认。手机端外发开关需要新版守护进程和独立面板，群内原生 @ 还需要新版 Hook。详见[本次锁定版本的说明](https://github.com/jinshenganyuci/WeChat-Native/blob/940c4237a17d421b5e88de852b180a3ac2ecdffb/extensions/wechat-native/README.md)。
 
 ## 功能
 
