@@ -58,6 +58,8 @@ RUN --network=none --mount=type=bind,from=wechat_source,source=/extension,target
     rm -rf apps/desktop/dist-webapp; \
     node apps/desktop/scripts/build-webapp.mjs --no-install; \
     test -s apps/desktop/dist-webapp/index.html; \
+    test -s /extension/plugin/wechat_native/compatibility.json; \
+    test -s /extension/plugin/wechat_native/updates/manifest.json; \
     cp -R /extension/plugin/wechat_native /output/plugin; \
     grep -qx 'kind: platform' /output/plugin/plugin.yaml; \
     sed -i 's/^kind: platform$/kind: standalone/' /output/plugin/plugin.yaml; \

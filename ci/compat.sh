@@ -64,6 +64,7 @@ case $gate in
     wechat-runtime)
         group=projects
         paths=(gateway/session_recovery.py tui_gateway/methods_projects.py)
+        offline+=(-v "$PWD/wechat-native.lock.json:/wechat-native.lock.json:ro")
         ;;
 esac
 mkdir "$work/output"
@@ -80,6 +81,7 @@ done
     -e PYTHONPATH=/extension/plugin:/opt/hermes -e WN_TEST_IMAGE_MODE=external -e GATE="$gate" "$DESKTOP" -ec '
     mkdir -p /tmp/wn-check
     if [[ $GATE == wechat-runtime ]]; then
+        .venv/bin/python -I -B /ci/check_update.py external
         for mode in off platform-off on; do
             .venv/bin/python -B /extension/tests/discovery_check.py "$mode"
         done

@@ -56,6 +56,9 @@ jobs:
           python3 -I -B ci/check_integration.py "$IMAGE" "$RUNNER_TEMP/wechat-desktop.log"
       - name: Compile Desktop assets and validate the optional Compose overlay
         run: |
+          checks=$(mktemp -d "$RUNNER_TEMP/wn-compose.XXXXXXXX")
+          python3 -I -B ci/wechat_checks.py extensions/wechat-native "$checks"
+          cd "$checks"
           bash extensions/wechat-native/scripts/prepare.sh "$IMAGE" "$RELEASE"
           bash extensions/wechat-native/scripts/compose.sh "$RELEASE" config --quiet
           python3 -B extensions/wechat-native/tests/check_release.py "$RELEASE"

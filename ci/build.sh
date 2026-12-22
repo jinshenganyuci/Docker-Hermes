@@ -37,7 +37,14 @@ grep -Fx VERIFIED "$RUNNER_TEMP/runtime.log"
 echo WECHAT_NATIVE_CHECK_BEGIN
 docker run "${opts[@]}" --entrypoint cat "$target" /opt/hermes/wechat-native.lock.json | cmp wechat-native.lock.json -
 python3 -I -B ci/fetch_wechat_native.py --verify "$extension"
-bash "$extension/scripts/check.sh" --local-image "$target" 2>&1 | tee "$RUNNER_TEMP/wechat-integration.log"
+docker run --rm --network none --pull never --user hermes --cap-drop ALL --security-opt no-new-privileges \
+    --tmpfs /opt/data:uid=10000,gid=10000,mode=0700 --tmpfs /tmp:rw,mode=1777,size=512m \
+    -e HOME=/tmp -e HERMES_HOME=/tmp/wn-check -e HERMES_DISABLE_LAZY_INSTALLS=1 \
+    -v "$extension:/extension:ro" -v "$PWD/ci:/ci:ro" --entrypoint /opt/hermes/.venv/bin/python \
+    "$target" -I -B /ci/check_update.py builtin
+checks=$(mktemp -d "$RUNNER_TEMP/wn-checks.XXXXXXXX")
+python3 -I -B ci/wechat_checks.py "$extension" "$checks"
+bash "$checks/extensions/wechat-native/scripts/check.sh" --local-image "$target" 2>&1 | tee "$RUNNER_TEMP/wechat-integration.log"
 python3 -I -B ci/check_integration.py "$target" "$RUNNER_TEMP/wechat-integration.log"
 echo WECHAT_NATIVE_CHECK_PASSED
 echo "Validated linux/$ARCH at $DIGEST"

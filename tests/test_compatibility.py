@@ -59,14 +59,31 @@ class CompatibilityTests(unittest.TestCase):
             'PASS delegated child identity isolated from GUI and Cron via native and MCP tools',
             'PASS scheduled Telegram check TG_DYNAMIC_REPEAT updated',
             'PASS scheduled Telegram check TG_DYNAMIC_REPEAT silent',
+            'PASS scheduled Telegram check TG_DYNAMIC_ROOM updated',
+            'PASS verified room reply, retained model output, cross-chat delivery and native mentions',
+            'PASS owner room schedule wechat_send None one delayed file to native origin',
+            'PASS owner room schedule wechat_send current_room one delayed file to native origin',
+            'PASS owner room schedule mcp__wechat_native__schedule current_room one delayed file to native origin',
+            'PASS owner room schedule cronjob_manage origin one delayed file to native origin',
+            'PASS owner room schedule cronjob_manage wechat_native:123@chatroom one delayed file to native origin',
         )
-        log = '\n'.join(markers) + '\nRan 440 tests in 1.3s\n\nOK\nPASS: real gateway, native project filing, slow-turn progress and profile boundaries\n'
+        cases = (
+            'test_local_status_check_install_and_rollback_without_pairing',
+            'test_agent_turns_and_children_cannot_install_code',
+            'test_process_compatibility_failure_does_not_rewrite_selection',
+            'test_owner_bot_quote_attestation_is_only_for_owner_without_mention',
+            'test_room_quoted_media_requires_the_current_turn_and_a_native_mention',
+            'test_group_quote_cannot_read_another_sender_room_kind_or_unadmitted_message',
+            'test_room_replies_default_to_native_quote_including_followups',
+        )
+        evidence = markers + tuple(f'{name} (fixture) ... ok' for name in cases)
+        log = '\n'.join(evidence) + '\nRan 536 tests in 1.3s\n\nOK\nPASS: real gateway, native project filing, slow-turn progress and profile boundaries\n'
         verify('ci:amd64', log)
-        for marker in markers:
+        for marker in evidence:
             for broken in (log.replace(marker, ''), marker + '\n' + log):
                 with self.subTest(marker=marker), self.assertRaises(ValueError):
                     verify('ci:amd64', broken)
-        for broken in (log.replace('440', '0'), log.replace('440', '439'), log.replace('OK', 'OK (skipped=1)'),
+        for broken in (log.replace('536', '0'), log.replace('536', '535'), log.replace('OK', 'OK (skipped=1)'),
                        log.replace('PASS:', 'FAIL:'), log.replace('native project filing', 'unknown'),
                        log.replace('slow-turn progress', 'unknown'), log + log):
             with self.assertRaises(ValueError):

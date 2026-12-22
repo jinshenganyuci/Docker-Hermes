@@ -32,7 +32,7 @@ assert r['success'] and len(cases) == r['numTotalTests'] == r['numPassedTests']
 assert all(test['status'] == 'passed' for test in cases)
 suites = {Path(row['name']).name: row['assertionResults'] for row in r['testResults']}
 expected = {
-    'WechatNative.test.tsx': (27, 'pairing, progress and delivery'),
+    'WechatNative.test.tsx': (37, 'pairing, updates, progress and delivery'),
     'WechatRoomBadge.test.tsx': (5, 'room badge'),
     'WechatRoutine.test.tsx': (4, 'routines'),
 }
@@ -41,4 +41,8 @@ for file, (minimum, label) in expected.items():
     count = len(suites[file])
     assert count >= minimum, (file, count)
     print('PASS', count, 'React', label, 'tests, no skips')
+updates = [case for case in suites['WechatNative.test.tsx']
+           if 'WeChat Native version management' in case['ancestorTitles']]
+assert len(updates) >= 9, 'Missing plugin update or recovery UI coverage'
+print('PASS', len(updates), 'plugin version management tests within WechatNative')
 PY
