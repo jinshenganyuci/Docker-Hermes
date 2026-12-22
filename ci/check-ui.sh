@@ -7,6 +7,7 @@ python3 -B /extension/ui/apply.py apps/desktop
 python3 -B /extension/ui/apply.py apps/desktop
 node --test /extension/ui/wechat-routes.test.mjs
 cp /extension/ui/{WechatNative,WechatRoomBadge}.test.tsx apps/desktop/src/app/messaging/
+cp /extension/ui/WechatRoutine.test.tsx apps/desktop/src/app/routines/
 mkdir -p .build/webapp-workspace
 tar --no-same-owner -xf /deps/deps.tar -C .build/webapp-workspace
 node apps/desktop/scripts/build-webapp.mjs --deps-only --no-install
@@ -16,9 +17,12 @@ cmp apps/desktop/src/app/messaging/WechatNative.test.tsx /extension/ui/WechatNat
 for component in WechatRoomBadge.tsx WechatRoomBadge.test.tsx wechat-scope.ts wechat-room.css; do
     cmp "apps/desktop/src/app/messaging/$component" "/extension/ui/$component"
 done
+for component in WechatRoutine.tsx WechatRoutine.test.tsx wechat-routes.ts; do
+    cmp "apps/desktop/src/app/routines/$component" "/extension/ui/$component"
+done
 cp /opt/hermes/scripts/vitest-worker-slots.mjs scripts/
 CI=1 pnpm --dir apps/desktop exec vitest run --project ui src/app/messaging/{WechatNative,WechatRoomBadge}.test.tsx \
-    --reporter=default --reporter=json --outputFile.json=/tmp/pairing.json
+    src/app/routines/WechatRoutine.test.tsx --reporter=default --reporter=json --outputFile.json=/tmp/pairing.json
 python3 -B - <<'PY'
 import json
 from pathlib import Path
@@ -27,8 +31,13 @@ cases = [case for suite in r['testResults'] for case in suite['assertionResults'
 assert r['success'] and len(cases) == r['numTotalTests'] == r['numPassedTests']
 assert all(test['status'] == 'passed' for test in cases)
 suites = {Path(row['name']).name: row['assertionResults'] for row in r['testResults']}
-assert len(r['testResults']) == 2 and set(suites) == {'WechatNative.test.tsx', 'WechatRoomBadge.test.tsx'}
-for file, minimum, label in [('WechatNative.test.tsx', 23, 'pairing, progress and delivery'), ('WechatRoomBadge.test.tsx', 5, 'room badge')]:
+expected = {
+    'WechatNative.test.tsx': (27, 'pairing, progress and delivery'),
+    'WechatRoomBadge.test.tsx': (5, 'room badge'),
+    'WechatRoutine.test.tsx': (4, 'routines'),
+}
+assert len(r['testResults']) == len(expected) and suites.keys() == expected.keys()
+for file, (minimum, label) in expected.items():
     count = len(suites[file])
     assert count >= minimum, (file, count)
     print('PASS', count, 'React', label, 'tests, no skips')

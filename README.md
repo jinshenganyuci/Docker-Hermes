@@ -4,7 +4,7 @@
 
 以 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) 的稳定版 Desktop 为基础，构建独立维护的 **full-r3** 全能镜像。单容器保留官方 Gateway、Webapp、定时调度与虚拟桌面入口。本项目与上游官方发行版独立。
 
-> 本次微信 0.11.0 更新由 GitHub Actions 构建，Debian 核验并发布 `linux/amd64` 镜像。对应的 `latest`、版本和提交标签都只含 amd64。使用其他架构时请保留原镜像摘要，拉取前先检查目标标签的平台。
+> 本次微信 0.12.0 更新由 GitHub Actions 构建，Debian 核验并发布 `linux/amd64` 镜像。对应的 `latest`、版本和提交标签都只含 amd64。使用其他架构时请保留原镜像摘要，拉取前先检查目标标签的平台。
 
 ## 首次使用
 
@@ -35,11 +35,11 @@ docker compose exec -T hermes cat /opt/hermes/.wechat-native-builtin  # 应输�
 
 会话可以自动归入微信项目。聊天过程提示由原有管理页控制，单聊的原生“正在输入”需要手机端 Hook 和守护进程均支持 0.9.0。升级容器不会更新手机端。
 
-**0.11.0 的发送确认有变化。** 管理员本人在桌面端或 WebUI 登录主智能体 `default`，明确指定收件人和内容后即可直接发送。重名时，在同一对话选择候选人即发送。管理员在微信私聊中向其他好友或群代发仍需确认码。内置 MCP 与原生工具沿用相同授权，独立的 stdio MCP 只创建草稿。
+**0.12.0 调整了外发权限。** 已有效配对、没有历史策略且未设置 `WN_DELIVERY_SCOPE` 时，Hermes 端默认允许管理员向好友和群发送。此前明确关闭的选择仍然有效。若设置了该环境变量，只有 `confirmed` 允许外发。手机端仍需对当前配对单独授权。
 
-默认仅允许主动发给本人和文件传输助手。向好友或群发送需要同时开启主档案和当前手机配对的外发授权。已设置的 `WN_DELIVERY_SCOPE=confirmed` 控制外发范围，桌面端和 WebUI 不再逐条要求确认码。群内原生 @ 仍需配套手机端支持。
+管理员可在桌面端或 WebUI 的主智能体 `default`，或从已登记的管理员微信私聊发起代发，无需另发确认码。好友、群聊和委派子任务无权代发。管理员微信私聊直接外发、同条消息多人 @、单独提醒和定时 @ 需要配套的 0.12.0 手机端，请同时核对守护进程和 Hook。
 
-条件定时任务绑定一个微信收件人，运行时校验签名。有更新才推送，无更新可保持静默。旧任务若未绑定微信目标，需在主智能体中指定收件人并保存。详见[本次锁定版本的说明](https://github.com/jinshenganyuci/WeChat-Native/blob/be7c1ffb92b43af780f62d1c40d3c1eaf275960f/extensions/wechat-native/README.md)。
+通过签名、当前配对和任务定义校验的旧任务可按内容动态选择收件人，无需重新保存。自动报告仍发往原目标。独立 stdio MCP 需要专用的 `WN_MCP_OWNER_TOKEN` 才能以管理员身份执行，单设 `WN_MCP_ENABLED` 无法授权。预览工具只创建草稿。详见[本次锁定版本的说明](https://github.com/jinshenganyuci/WeChat-Native/blob/92890a249b2065bf3fd43529461f1e2060a3b135/extensions/wechat-native/README.md)。
 
 ## 功能
 
@@ -229,7 +229,7 @@ Sub2API 未配置、超时、非 200、截断、拒绝、结果不明确、摘�
 |---|---|---|
 | `speed-patch` | 只在解析出的官方 Desktop 摘要上校验四个上游文件、速度补丁和 216 个模拟请求 | 只有原有预检能标记可修复故障，AI 仍只可提交速度补丁及两份哈希文件 |
 | `wechat-runtime` | 在原版 Desktop 上仅挂载两个项目归类适配文件，验证插件发现、授权、原生消息、媒体、配对、好友隔离、进度与项目归类 | 检查 WeChat-Native 的运行时接口 |
-| `wechat-ui` | 仅在原版前端解析冻结依赖，再断网运行 UI 补丁幂等检查、路由测试、至少 23 项 React 配对、进度与投递组件测试和 5 项侧栏群标识测试 | 检查 Webapp 接入点及组件，任何跳过均失败 |
+| `wechat-ui` | 仅在原版前端解析冻结依赖，再断网运行 UI 补丁幂等检查、路由测试、至少 27 项 React 配对、进度与投递组件测试、5 项侧栏群标识测试和 4 项例行任务组件测试 | 检查 Webapp 接入点及组件，任何跳过均失败 |
 | `wechat-cron` | 在临时目录生成四个定时任务覆盖文件，单独验证签名、收件人和草稿 | 检查定时任务适配层 |
 | `image-dependencies` | 构建 `full` 阶段，检查官方 Python 环境、原生库、桌面工具、Office、OCR、字体和媒体处理 | 检查上游环境及镜像附加工具 |
 | `integrated-image` | 对最终镜像核对锁文件、六份原版宿主文件备份、八份运行时文件和前端资源，验证内置插件、完整回归、真实 Gateway 与模拟手机 | 任一失败禁止推进镜像 |
