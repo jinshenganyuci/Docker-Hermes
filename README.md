@@ -4,7 +4,7 @@
 
 以 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) 的稳定版 Desktop 为基础，构建独立维护的 **full-r3** 全能镜像。单容器保留官方 Gateway、Webapp、定时调度与虚拟桌面入口。本项目与上游官方发行版独立。
 
-> 本次微信 0.12.0 更新由 GitHub Actions 构建，Debian 核验并发布 `linux/amd64` 镜像。对应的 `latest`、版本和提交标签都只含 amd64。使用其他架构时请保留原镜像摘要，拉取前先检查目标标签的平台。
+> 本次微信 0.12.1 更新由 GitHub Actions 构建，Debian 核验并发布 `linux/amd64` 镜像。对应的 `latest`、版本和提交标签都只含 amd64。使用其他架构时请保留原镜像摘要，拉取前先检查目标标签的平台。
 
 ## 首次使用
 
@@ -37,9 +37,11 @@ docker compose exec -T hermes cat /opt/hermes/.wechat-native-builtin  # 应输�
 
 **0.12.0 调整了外发权限。** 已有效配对、没有历史策略且未设置 `WN_DELIVERY_SCOPE` 时，Hermes 端默认允许管理员向好友和群发送。此前明确关闭的选择仍然有效。若设置了该环境变量，只有 `confirmed` 允许外发。手机端仍需对当前配对单独授权。
 
-管理员可在桌面端或 WebUI 的主智能体 `default`，或从已登记的管理员微信私聊发起代发，无需另发确认码。好友、群聊和委派子任务无权代发。管理员微信私聊直接外发、同条消息多人 @、单独提醒和定时 @ 需要配套的 0.12.0 手机端，请同时核对守护进程和 Hook。
+管理员可在桌面端或 WebUI 的主智能体 `default`，或从已登记的管理员微信私聊发起代发，无需另发确认码。好友、其他群成员和委派子任务无权代发或创建微信定时任务。管理员微信私聊直接外发、同条消息多人 @、单独提醒和定时 @ 需要配套的 0.12.0 手机端，请同时核对守护进程和 Hook。
 
-通过签名、当前配对和任务定义校验的旧任务可按内容动态选择收件人，无需重新保存。自动报告仍发往原目标。独立 stdio MCP 需要专用的 `WN_MCP_OWNER_TOKEN` 才能以管理员身份执行，单设 `WN_MCP_ENABLED` 无法授权。预览工具只创建草稿。详见[本次锁定版本的说明](https://github.com/jinshenganyuci/WeChat-Native/blob/92890a249b2065bf3fd43529461f1e2060a3b135/extensions/wechat-native/README.md)。
+**0.12.1 支持管理员在群里创建定时任务。** 已登记的管理员在微信群里用微信原生 @ 机器人后，可以查询微信目标、向原群回复文字或文件，也可以创建定时任务。原生 `cronjob` 的默认目标 `origin` 指向该群。使用微信 `schedule` 时，指定 `target=current_room` 可将报告投递到本群，省略目标则只在本地保存报告。手机端可继续使用 0.12.0。
+
+通过签名、当前配对和任务定义校验的旧任务可按内容动态选择收件人，无需重新保存。自动报告仍发往原目标。独立 stdio MCP 需要专用的 `WN_MCP_OWNER_TOKEN` 才能以管理员身份执行，单设 `WN_MCP_ENABLED` 无法授权。预览工具只创建草稿。详见[本次锁定版本的说明](https://github.com/jinshenganyuci/WeChat-Native/blob/a7c6b0370761bbf404981f2da2c54521e01aa8f6/extensions/wechat-native/README.md)。
 
 ## 功能
 
