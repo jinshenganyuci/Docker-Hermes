@@ -54,7 +54,13 @@ RUN --network=none --mount=type=bind,from=wechat_source,source=/extension,target
     set -eu; echo WECHAT_NATIVE_BUILD_BEGIN; \
     cp -a /web-deps .build/webapp-workspace; \
     python3 -B /extension/runtime/cron_patch.py /opt/hermes /output/runtime; \
+    test "$(find /output/runtime -type f | wc -l)" -eq 10; \
+    for file in cron/jobs.py cron/job_definition.py cron/scheduler.py cron/scheduler_prompt.py \
+        cron/scheduler_delivery.py hermes_cli/web_server_cron.py gateway/session_recovery.py \
+        gateway/run_turn.py gateway/session_execution.py tui_gateway/methods_projects.py; do \
+        test -s "/output/runtime/$file"; done; \
     python3 -B /extension/ui/apply.py apps/desktop; \
+    cmp /extension/ui/WechatGroups.tsx apps/desktop/src/app/messaging/WechatGroups.tsx; \
     rm -rf apps/desktop/dist-webapp; \
     node apps/desktop/scripts/build-webapp.mjs --no-install; \
     test -s apps/desktop/dist-webapp/index.html; \
@@ -67,11 +73,12 @@ RUN --network=none --mount=type=bind,from=wechat_source,source=/extension,target
     echo WECHAT_NATIVE_BUILD_PASSED
 
 FROM full AS release
-# Reproduce the scheduler and project overlays from all six pristine host files.
+# Keep the eight host originals needed to reproduce the ten runtime overlays.
 # A standalone bundle registers the platform only after explicit opt-in + pairing.
 RUN --network=none set -eu; test ! -e plugins/wechat_native; \
     mkdir /opt/wn-upstream; cp --parents cron/jobs.py cron/job_definition.py cron/scheduler_delivery.py \
-        hermes_cli/web_server_cron.py gateway/session_recovery.py tui_gateway/methods_projects.py /opt/wn-upstream/; \
+        hermes_cli/web_server_cron.py gateway/session_recovery.py gateway/run_turn.py \
+        gateway/session_execution.py tui_gateway/methods_projects.py /opt/wn-upstream/; \
     chmod -R a+rX,go-w /opt/wn-upstream; \
     rm -rf apps/desktop/dist-webapp; echo 1 > .wechat-native-builtin
 COPY --chmod=0644 wechat-native.lock.json /opt/hermes/wechat-native.lock.json

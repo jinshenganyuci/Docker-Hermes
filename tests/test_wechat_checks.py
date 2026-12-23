@@ -2,28 +2,33 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from ci.wechat_checks import RULES, stage
+from ci.wechat_checks import stage
 
 
 class InventoryTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         self.src, self.output = root / 'source', root / 'checks'
-        for name, (before, _) in RULES.items():
+        self.inventory = {
+            'scripts/prepare.sh': "! -name manifest.json ! -name compatibility.json -delete",
+            'tests/builtin_check.py': "path.name in {'plugin.yaml', 'manifest.json', 'compatibility.json'}",
+        }
+        for name, text in self.inventory.items():
             path = self.src / name
             path.parent.mkdir(parents=True)
-            path.write_text(before)
+            path.write_text(text)
         self.file = Path('plugin/wechat_native/compatibility.json')
         (self.src / self.file).parent.mkdir(parents=True)
-        (self.src / self.file).write_text('{"epoch": 2}')
+        (self.src / self.file).write_text('{"epoch": 3}')
 
     def test_stages_contract_without_changing_locked_source(self):
         stage(self.src, self.output)
         staged = self.output / 'extensions/wechat-native'
-        for name, (before, after) in RULES.items():
-            self.assertEqual((self.src / name).read_text(), before)
-            self.assertEqual((staged / name).read_text(), after)
-            self.assertIn('compatibility.json', after)
+        for name, text in self.inventory.items():
+            self.assertEqual((self.src / name).read_text(), text)
+            self.assertEqual((staged / name).read_text(), text)
+        self.assertEqual((self.output / 'compose.yaml').read_bytes(),
+                         (Path(__file__).resolve().parents[1] / 'compose.yaml').read_bytes())
         self.assertEqual((staged / self.file).read_bytes(), (self.src / self.file).read_bytes())
 
     def test_refuses_missing_contract(self):
@@ -31,10 +36,7 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             stage(self.src, self.output)
 
-    def test_refuses_drift_or_ambiguous_file_lists(self):
-        for index, (name, (before, _)) in enumerate(RULES.items()):
-            for count in (0, 2):
-                (self.src / name).write_text(before * count)
-                with self.subTest(name=name, count=count), self.assertRaises(ValueError):
-                    stage(self.src, self.output / f'case-{index}-{count}')
-            (self.src / name).write_text(before)
+    def test_refuses_empty_contract(self):
+        (self.src / self.file).write_bytes(b'')
+        with self.assertRaises(ValueError):
+            stage(self.src, self.output)

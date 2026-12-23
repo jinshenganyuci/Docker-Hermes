@@ -61,6 +61,9 @@ class CompatibilityTests(unittest.TestCase):
             'PASS scheduled Telegram check TG_DYNAMIC_REPEAT silent',
             'PASS scheduled Telegram check TG_DYNAMIC_ROOM updated',
             'PASS verified room reply, retained model output, cross-chat delivery and native mentions',
+            'PASS ordinary room messages immediately after native mentions stay outside Hermes',
+            'PASS public group owner, friend, stranger, sender isolation, project, quote, '
+            'approved guest MCP file, model switch and revoke',
             'PASS owner room schedule wechat_send None one delayed file to native origin',
             'PASS owner room schedule wechat_send current_room one delayed file to native origin',
             'PASS owner room schedule mcp__wechat_native__schedule current_room one delayed file to native origin',
@@ -74,16 +77,23 @@ class CompatibilityTests(unittest.TestCase):
             'test_owner_bot_quote_attestation_is_only_for_owner_without_mention',
             'test_room_quoted_media_requires_the_current_turn_and_a_native_mention',
             'test_group_quote_cannot_read_another_sender_room_kind_or_unadmitted_message',
-            'test_room_replies_default_to_native_quote_including_followups',
+            'test_quote_inbound_defaults_to_native_quote_reply',
+            'test_room_reply_quotes_by_default_and_respects_explicit_opt_out',
+            'test_public_room_shadows_every_personal_grant_and_isolates_each_speaker',
+            'test_scope_origins_and_session_checked_before_any_service_access',
+            'test_room_keeps_own_soul_without_launch_prefill_or_context_files',
+            'test_tg_download_job_cannot_be_borrowed_by_another_member_room_or_grant',
+            'test_oversize_only_public_links_and_short_download_cleanup',
+            'test_no_dispatch_without_live_ticket_and_fresh_approval',
         )
         evidence = markers + tuple(f'{name} (fixture) ... ok' for name in cases)
-        log = '\n'.join(evidence) + '\nRan 536 tests in 1.3s\n\nOK\nPASS: real gateway, native project filing, slow-turn progress and profile boundaries\n'
+        log = '\n'.join(evidence) + '\nRan 620 tests in 1.3s\n\nOK\nPASS: real gateway, native project filing, slow-turn progress and profile boundaries\n'
         verify('ci:amd64', log)
         for marker in evidence:
             for broken in (log.replace(marker, ''), marker + '\n' + log):
                 with self.subTest(marker=marker), self.assertRaises(ValueError):
                     verify('ci:amd64', broken)
-        for broken in (log.replace('536', '0'), log.replace('536', '535'), log.replace('OK', 'OK (skipped=1)'),
+        for broken in (log.replace('620', '0'), log.replace('620', '619'), log.replace('OK', 'OK (skipped=1)'),
                        log.replace('PASS:', 'FAIL:'), log.replace('native project filing', 'unknown'),
                        log.replace('slow-turn progress', 'unknown'), log + log):
             with self.assertRaises(ValueError):
@@ -94,14 +104,15 @@ class CompatibilityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify('ci:amd64', broken)
 
-    def test_six_pristine_runtime_backups_and_two_disjoint_gates(self):
+    def test_eight_pristine_runtime_backups_and_two_disjoint_gates(self):
         docker = (ROOT / 'Dockerfile').read_text()
         script = (ROOT / 'ci/compat.sh').read_text()
         cron = {'cron/jobs.py', 'cron/job_definition.py', 'cron/scheduler_delivery.py',
                 'hermes_cli/web_server_cron.py'}
         projects = {'gateway/session_recovery.py', 'tui_gateway/methods_projects.py'}
         files = docker.split('cp --parents ', 1)[1].split(' /opt/wn-upstream/', 1)[0]
-        self.assertCountEqual(files.replace(chr(92), '').split(), cron | projects)
+        group_agent = {'gateway/run_turn.py', 'gateway/session_execution.py'}
+        self.assertCountEqual(files.replace(chr(92), '').split(), cron | projects | group_agent)
         for gate, group, paths in [('wechat-cron', 'cron', cron), ('wechat-runtime', 'projects', projects)]:
             block = script.split('    ' + gate + ')', 1)[1].split(';;', 1)[0]
             self.assertIn('group=' + group, block)

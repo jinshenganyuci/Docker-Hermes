@@ -14,7 +14,7 @@ node apps/desktop/scripts/build-webapp.mjs --deps-only --no-install
 cd .build/webapp-workspace
 cmp apps/desktop/src/app/messaging/WechatNative.tsx /extension/ui/WechatNative.tsx
 cmp apps/desktop/src/app/messaging/WechatNative.test.tsx /extension/ui/WechatNative.test.tsx
-for component in WechatRoomBadge.tsx WechatRoomBadge.test.tsx wechat-scope.ts wechat-room.css; do
+for component in WechatGroups.tsx WechatRoomBadge.tsx WechatRoomBadge.test.tsx wechat-scope.ts wechat-room.css; do
     cmp "apps/desktop/src/app/messaging/$component" "/extension/ui/$component"
 done
 for component in WechatRoutine.tsx WechatRoutine.test.tsx wechat-routes.ts; do
@@ -32,7 +32,7 @@ assert r['success'] and len(cases) == r['numTotalTests'] == r['numPassedTests']
 assert all(test['status'] == 'passed' for test in cases)
 suites = {Path(row['name']).name: row['assertionResults'] for row in r['testResults']}
 expected = {
-    'WechatNative.test.tsx': (37, 'pairing, updates, progress and delivery'),
+    'WechatNative.test.tsx': (43, 'pairing, updates, progress, delivery and groups'),
     'WechatRoomBadge.test.tsx': (5, 'room badge'),
     'WechatRoutine.test.tsx': (4, 'routines'),
 }
@@ -45,4 +45,8 @@ updates = [case for case in suites['WechatNative.test.tsx']
            if 'WeChat Native version management' in case['ancestorTitles']]
 assert len(updates) >= 9, 'Missing plugin update or recovery UI coverage'
 print('PASS', len(updates), 'plugin version management tests within WechatNative')
+groups = [case for case in suites['WechatNative.test.tsx']
+          if 'Dedicated WeChat group profiles' in case['ancestorTitles']]
+assert len(groups) >= 6, 'Missing dedicated WeChat group profile UI coverage'
+print('PASS', len(groups), 'dedicated WeChat group profile tests within WechatNative')
 PY
