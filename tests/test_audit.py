@@ -1,6 +1,7 @@
 """Offline coverage for the independent reviewer and candidate-bound gate."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -122,6 +123,38 @@ class AuditTest(unittest.TestCase):
             audit.main(self.root)
         request.assert_called_once()
         self.assertFalse(self.output.exists())
+
+    @patch("ci.repair.http.client.HTTPSConnection")
+    def test_review_errors_are_categorized_without_disclosing_service_data(self, connection):
+        for status, kind, data, category in (
+            (503, "text/plain", "fixture-auth", "HTTP 503"),
+            (200, "application/json", '{"status":"failed","error":{"code":"insufficient_quota"}}',
+             "service rate or quota limit"),
+            (200, "text/event-stream", 'data: {"type":"error","message":"fixture-auth"}\n\n',
+             "service reported a failed or incomplete response"),
+            (200, "text/event-stream", 'data: {"type":"fixture-auth"}\n\n',
+             "unexpected event or mismatched event name"),
+            (200, "text/event-stream", "data: [DONE]\n\n", "incomplete event stream"),
+            (200, "application/json", '{"status":"completed","output_text":"fixture-auth"}',
+             "completed output is not strict JSON"),
+        ):
+            with self.subTest(category=category), patch("sys.stderr", new_callable=io.StringIO) as log:
+                connection.reset_mock()
+                response = connection.return_value.getresponse.return_value
+                response.status = status
+                response.getheader.return_value = kind
+                response.read.return_value = data.encode()
+                response.readline.side_effect = data.encode().splitlines(keepends=True) + [b""]
+                with self.assertRaises(repair.ServiceError):
+                    audit.main(self.root)
+                self.assertEqual(log.getvalue(), f"Review service failure: {category}\n")
+                connection.return_value.request.assert_called_once()
+                connection.return_value.close.assert_called_once()
+                self.assertFalse(self.output.exists())
+
+    def test_transport_error_messages_do_not_reach_review_logs(self):
+        for error in (TimeoutError, OSError, ValueError, repair.ServiceError):
+            self.assertNotIn("fixture-auth", repair.failure_category(error("fixture-auth")))
 
     @patch("ci.repair.request")
     def test_reject_changed_or_wrong_sources(self, request):

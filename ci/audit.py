@@ -112,8 +112,8 @@ def main(root=None):
     settings, _ = repair.service_settings(context)
     try:
         response = repair.request(context, *settings, instructions=INSTRUCTIONS)
-    except Exception:
-        print("Review service request or response processing failed.", file=sys.stderr)
+    except Exception as exc:
+        print("Review service failure:", repair.failure_category(exc), file=sys.stderr)
         raise
     if isinstance(response, dict) and response.get("decision") == "reject":
         print("Reviewer returned a rejection.", file=sys.stderr)

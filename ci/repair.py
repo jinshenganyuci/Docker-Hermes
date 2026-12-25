@@ -3,6 +3,7 @@
 
 import argparse
 import difflib
+from enum import Enum
 import http.client
 import json
 import os
@@ -47,6 +48,55 @@ Each before must match a unique, exact substring of one snippet, with indentatio
 and newlines. Keep edits short, non-overlapping and within the supplied snippets.
 Do not include line numbers. Use an empty edits array if replay is sufficient.
 Do not produce scripts, imports, shell commands, explanations or a diff."""
+
+
+class ServiceError(ValueError):
+    """A failed request. Only a fixed category may be included in audit logs."""
+
+
+class Failure(Enum):
+    MEDIA = "unsupported response media type"
+    EARLY_END = "incomplete event stream"
+    REMOTE = "service reported a failed or incomplete response"
+    CAPACITY = "service rate or quota limit"
+    CONTEXT = "service context limit"
+    UPSTREAM = "upstream service error"
+    EVENT = "unexpected event or mismatched event name"
+    DEADLINE = "event stream deadline exceeded"
+    SIZE = "response size limit exceeded"
+    OUTPUT = "completed output is not strict JSON"
+
+
+def service_failure(event):
+    response = event.get("response") or event
+    if isinstance(response, dict):
+        error = response.get("error") or response
+        if isinstance(error, dict):
+            code = error.get("code")
+            if code in ("rate_limit_exceeded", "insufficient_quota"):
+                return Failure.CAPACITY
+            if code == "context_length_exceeded":
+                return Failure.CONTEXT
+            if code in ("server_error", "upstream_error", "upstream_request_failed"):
+                return Failure.UPSTREAM
+    return Failure.REMOTE
+
+
+def failure_category(exc):
+    # Never interpolate exception details, headers, event names, bodies or URLs.
+    if isinstance(exc, ServiceError) and len(exc.args) == 1:
+        value = exc.args[0]
+        if isinstance(value, Failure):
+            return value.value
+        if type(value) is int and 100 <= value <= 599:
+            return f"HTTP {value}"
+    if isinstance(exc, TimeoutError):
+        return "connection or read timeout"
+    if isinstance(exc, ssl.SSLError):
+        return "TLS failure"
+    if isinstance(exc, (OSError, http.client.HTTPException)):
+        return "connection or HTTP transport failure"
+    return "invalid request or inconsistent response"
 
 
 def require(condition):
@@ -130,6 +180,8 @@ def strict_json(data):
 
 
 def message_text(response):
+    if isinstance(response, dict) and response.get("status") in ("failed", "incomplete", "cancelled"):
+        raise ServiceError(service_failure(response))
     require(isinstance(response, dict) and response.get("status") == "completed")
     require(response.get("error") is None and response.get("incomplete_details") is None)
     output = response.get("output", [])
@@ -159,9 +211,11 @@ def answer(response):
     """Parse Responses JSON or a complete SSE stream with bounded memory."""
     kind = response.getheader("Content-Type", "").partition(";")[0].lower().strip()
     if kind != "text/event-stream":
-        require(kind == "application/json")
+        if kind != "application/json":
+            raise ServiceError(Failure.MEDIA)
         data = response.read(RESPONSE_LIMIT + 1)
-        require(len(data) <= RESPONSE_LIMIT)
+        if len(data) > RESPONSE_LIMIT:
+            raise ServiceError(Failure.SIZE)
         text = message_text(strict_json(data))
         require(text)
         return text
@@ -172,9 +226,13 @@ def answer(response):
     while remaining > 0 and time.monotonic() < deadline:
         raw = response.readline(min(remaining + 1, 256 * 1024))
         remaining -= len(raw)
-        require(remaining >= 0 and (not raw or raw.endswith(b"\n")))
+        if remaining < 0:
+            raise ServiceError(Failure.SIZE)
+        if raw and not raw.endswith(b"\n"):
+            raise ServiceError(Failure.EARLY_END)
         if not raw:
-            require(not fields and event_name is None and final is not None)
+            if fields or event_name is not None or final is None:
+                raise ServiceError(Failure.EARLY_END)
             return final
         line = raw.decode("utf-8").rstrip("\r\n")
         if line.startswith("event:"):
@@ -186,13 +244,18 @@ def answer(response):
             payload = "\n".join(fields)
             fields.clear()
             if payload == "[DONE]":
-                require(final is not None and event_name in (None, "done"))
+                if final is None:
+                    raise ServiceError(Failure.EARLY_END)
+                require(event_name in (None, "done"))
                 return final
             require(final is None)
             event = strict_json(payload)
             require(isinstance(event, dict))
             kind = event.get("type")
-            require(isinstance(kind, str) and kind in TEXT_EVENTS and event_name in (None, kind))
+            if kind in ("error", "response.failed", "response.incomplete", "response.cancelled"):
+                raise ServiceError(service_failure(event))
+            if not isinstance(kind, str) or kind not in TEXT_EVENTS or event_name not in (None, kind):
+                raise ServiceError(Failure.EVENT)
             event_name = None
             if kind in ("response.output_item.added", "response.output_item.done"):
                 require(event.get("item", {}).get("type") in ("message", "reasoning"))
@@ -216,7 +279,7 @@ def answer(response):
             require(event_name is None)
         else:
             require(line.startswith((":", "id:", "retry:")))
-    raise ValueError("No complete response")
+    raise ServiceError(Failure.SIZE if remaining <= 0 else Failure.DEADLINE)
 
 
 def service_settings(context):
@@ -246,8 +309,13 @@ def request(context, base, key, model, effort, *, instructions=INSTRUCTIONS):
             "Accept": "text/event-stream, application/json",
         })
         response = conn.getresponse()
-        require(response.status == 200)
-        return strict_json(answer(response))
+        if response.status != 200:
+            raise ServiceError(response.status)
+        text = answer(response)
+        try:
+            return strict_json(text)
+        except ValueError:
+            raise ServiceError(Failure.OUTPUT) from None
     finally:
         conn.close()
 
