@@ -133,7 +133,7 @@ class AuditTest(unittest.TestCase):
             (200, "text/event-stream", 'data: {"type":"error","message":"fixture-auth"}\n\n',
              "service reported a failed or incomplete response"),
             (200, "text/event-stream", 'data: {"type":"fixture-auth"}\n\n',
-             "unexpected event or mismatched event name"),
+             "unexpected event type"),
             (200, "text/event-stream", "data: [DONE]\n\n", "incomplete event stream"),
             (200, "application/json", '{"status":"completed","output_text":"fixture-auth"}',
              "completed output is not strict JSON"),
@@ -155,6 +155,41 @@ class AuditTest(unittest.TestCase):
     def test_transport_error_messages_do_not_reach_review_logs(self):
         for error in (TimeoutError, OSError, ValueError, repair.ServiceError):
             self.assertNotIn("fixture-auth", repair.failure_category(error("fixture-auth")))
+
+    @patch("ci.repair.http.client.HTTPSConnection")
+    def test_keepalive_cannot_approve_a_candidate_or_hide_a_bad_stream(self, connection):
+        response = connection.return_value.getresponse.return_value
+        response.status = 200
+        response.getheader.return_value = "text/event-stream"
+        heartbeat = 'data: {"type":"keepalive","sequence_number":3}\n\n'
+        named = "event: keepalive\n" + heartbeat
+
+        def completed(value):
+            data = {"type": "response.completed",
+                    "response": {"status": "completed", "output_text": json.dumps(value)}}
+            return "event: response.completed\ndata: " + json.dumps(data) + "\n\n"
+
+        good = completed(self.approved)
+        for bad in (
+            named, heartbeat + "data: [DONE]\n\n", good + named,
+            "event: response.completed\n" + heartbeat + good,
+            "event: keepalive\n" + good.split("\n", 1)[1],
+            named.replace('"sequence_number":3', '"error":"failed"') + good,
+            named.replace('"sequence_number":3', '"delta":"text"') + good,
+            named.replace(':3}', ':true}') + good, named.replace(':3}', ':-1}') + good,
+            named + 'data: {"type":"response.refusal.delta"}\n\n' + good,
+            named + completed(dict(self.approved, decision="reject")),
+            named + completed(dict(self.approved, candidate_sha256="0" * 64)),
+        ):
+            with self.subTest(bad=bad):
+                response.readline.side_effect = bad.encode().splitlines(keepends=True) + [b""]
+                with self.assertRaises(ValueError):
+                    audit.main(self.root)
+                self.assertFalse(self.output.exists())
+        stream = named + heartbeat + good + "data: [DONE]\n\n"
+        response.readline.side_effect = stream.encode().splitlines(keepends=True) + [b""]
+        audit.main(self.root)
+        self.assertEqual(self.output.read_text(), f"approved={self.digest}\n")
 
     @patch("ci.repair.request")
     def test_reject_changed_or_wrong_sources(self, request):

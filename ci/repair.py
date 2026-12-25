@@ -61,7 +61,9 @@ class Failure(Enum):
     CAPACITY = "service rate or quota limit"
     CONTEXT = "service context limit"
     UPSTREAM = "upstream service error"
-    EVENT = "unexpected event or mismatched event name"
+    EVENT = "unexpected event type"
+    MISMATCH = "mismatched event name"
+    HEARTBEAT = "invalid keepalive frame"
     DEADLINE = "event stream deadline exceeded"
     SIZE = "response size limit exceeded"
     OUTPUT = "completed output is not strict JSON"
@@ -254,7 +256,18 @@ def answer(response):
             kind = event.get("type")
             if kind in ("error", "response.failed", "response.incomplete", "response.cancelled"):
                 raise ServiceError(service_failure(event))
-            if not isinstance(kind, str) or kind not in TEXT_EVENTS or event_name not in (None, kind):
+            if event_name not in (None, kind):
+                raise ServiceError(Failure.MISMATCH)
+            if kind == "keepalive":
+                # Sub2API forwards pre-output keepalives with or without an
+                # event line. They count against both limits and never supply
+                # text or completion. The final-is-None check applies above.
+                seq = event.get("sequence_number", 0)
+                if set(event) - {"type", "sequence_number"} or type(seq) is not int or seq < 0:
+                    raise ServiceError(Failure.HEARTBEAT)
+                event_name = None
+                continue
+            if not isinstance(kind, str) or kind not in TEXT_EVENTS:
                 raise ServiceError(Failure.EVENT)
             event_name = None
             if kind in ("response.output_item.added", "response.output_item.done"):
