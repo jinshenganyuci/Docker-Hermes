@@ -164,6 +164,26 @@ class RepairTest(unittest.TestCase):
         self.assertEqual(repair.answer(Response(delta + terminal + "data: [DONE]\n\n",
                                                 kind="text/event-stream")), text)
 
+    def test_large_final_event_needs_a_complete_line_within_stream_budget(self):
+        value = json.dumps(SAMPLE)
+        message = {"type": "message", "content": [{"type": "output_text", "text": value}]}
+        reasoning = {"type": "reasoning", "encrypted_content": "x" * (270 * 1024)}
+        event = {"type": "response.completed",
+                 "response": {"status": "completed", "output": [reasoning, message]}}
+        frame = "event: response.completed\ndata: " + json.dumps(event) + "\n\n"
+
+        def read(stream):
+            return repair.answer(Response(stream, kind="text/event-stream"))
+
+        self.assertEqual(read(frame + "data: [DONE]\n\n"), value)
+        for partial in (frame[:-1], frame[:-2], frame[:260 * 1024]):
+            with self.assertRaises(ValueError):
+                read(partial)
+        with patch.object(repair, "RESPONSE_LIMIT", len(frame) + 1):
+            self.assertEqual(read(frame), value)
+            with self.assertRaises(repair.ServiceError):
+                read('data: {"type":"keepalive"}\n\n' + frame)
+
     def test_response_size(self):
         with patch.object(repair, "RESPONSE_LIMIT", 12):
             for kind in ("text/event-stream", "application/json"):

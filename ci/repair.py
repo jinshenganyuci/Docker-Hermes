@@ -57,6 +57,9 @@ class ServiceError(ValueError):
 class Failure(Enum):
     MEDIA = "unsupported response media type"
     EARLY_END = "incomplete event stream"
+    LINE = "unterminated event stream line"
+    NO_FINAL = "stream ended before response.completed"
+    DONE = "DONE without response.completed"
     REMOTE = "service reported a failed or incomplete response"
     CAPACITY = "service rate or quota limit"
     CONTEXT = "service context limit"
@@ -226,15 +229,20 @@ def answer(response):
     deltas, fields = [], []
     final = event_name = done_text = None
     while remaining > 0 and time.monotonic() < deadline:
-        raw = response.readline(min(remaining + 1, 256 * 1024))
+        # A complete final event may contain a large reasoning item. Read
+        # one full line within the remaining stream budget. A smaller fixed
+        # readline cap can split a valid event and mimic a truncated stream.
+        raw = response.readline(remaining + 1)
         remaining -= len(raw)
         if remaining < 0:
             raise ServiceError(Failure.SIZE)
         if raw and not raw.endswith(b"\n"):
-            raise ServiceError(Failure.EARLY_END)
+            raise ServiceError(Failure.LINE)
         if not raw:
-            if fields or event_name is not None or final is None:
+            if fields or event_name is not None:
                 raise ServiceError(Failure.EARLY_END)
+            if final is None:
+                raise ServiceError(Failure.NO_FINAL)
             return final
         line = raw.decode("utf-8").rstrip("\r\n")
         if line.startswith("event:"):
@@ -247,7 +255,7 @@ def answer(response):
             fields.clear()
             if payload == "[DONE]":
                 if final is None:
-                    raise ServiceError(Failure.EARLY_END)
+                    raise ServiceError(Failure.DONE)
                 require(event_name in (None, "done"))
                 return final
             require(final is None)

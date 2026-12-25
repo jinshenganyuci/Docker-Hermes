@@ -134,7 +134,7 @@ class AuditTest(unittest.TestCase):
              "service reported a failed or incomplete response"),
             (200, "text/event-stream", 'data: {"type":"fixture-auth"}\n\n',
              "unexpected event type"),
-            (200, "text/event-stream", "data: [DONE]\n\n", "incomplete event stream"),
+            (200, "text/event-stream", "data: [DONE]\n\n", "DONE without response.completed"),
             (200, "application/json", '{"status":"completed","output_text":"fixture-auth"}',
              "completed output is not strict JSON"),
         ):
