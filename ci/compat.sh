@@ -23,8 +23,10 @@ if [[ $gate == image-dependencies ]]; then
     echo "PASS $gate"
     exit 0
 fi
-extension="$work/verified"
-bash ci/wechat-source.sh "$extension"
+locked="$work/verified"
+bash ci/wechat-source.sh "$locked"
+python3 -I -B ci/wechat_checks.py "$locked" "$work" --host-only
+extension="$work/extensions/wechat-native"
 docker image inspect "$DESKTOP" >/dev/null 2>&1 || docker pull -q "$DESKTOP"
 run=(docker run --rm --pull never --security-opt no-new-privileges --entrypoint /bin/bash -w /opt/hermes)
 offline=("${run[@]}" --network none -v "$extension:/extension:ro" -v "$PWD/ci:/ci:ro")
@@ -64,7 +66,7 @@ case $gate in
     wechat-runtime)
         group=projects
         paths=(gateway/session_recovery.py tui_gateway/methods_projects.py)
-        offline+=(-v "$PWD/wechat-native.lock.json:/wechat-native.lock.json:ro")
+        offline+=(-v "$locked:/locked:ro" -v "$PWD/wechat-native.lock.json:/wechat-native.lock.json:ro")
         ;;
 esac
 mkdir "$work/output"

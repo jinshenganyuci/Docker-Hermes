@@ -1,0 +1,118 @@
+--- a/tests/native_gateway_check.py
++++ b/tests/native_gateway_check.py
+@@ -260,7 +260,8 @@
+         else:
+             args = {"action": "create", "schedule": "every 2h" if case.recurring else "in 2h",
+-                    "name": case.channel, "prompt": case.prompt, "deliver": case.deliver, "wrap_response": "off"}
++                    "name": case.channel, "prompt": case.prompt, "deliver": case.deliver,
++                    "enabled_toolsets": ["fixture", SEND_TOOL], "wrap_response": "off"}
+             offer_tool(choice, messages, tools, ROUTINE_TOOL, args, create_id, "NEWS_CREATE_DENIED",
+-                       description="Schedule recurring or one-off agent tasks")
++                       description="Schedule reminders, follow-ups and checks: once, a few times, or recurring.")
+         return
+
+@@ -414,4 +415,7 @@
+                 return self.send_error(400, "Wrong model for the active profile")
+             reply = f"{model} received {markers[-1]}" if markers else "auxiliary response"
++            if (not primary and users and ROUTINE_REQUEST in str(users[-1])
++                    and "<job>" in str(users[-1]) and "APPROVE, DENY, or ESCALATE?" in str(users[-1])):
++                reply = f'APPROVE "{ROUTINE_REQUEST}"'
+             if primary:
+                 reply = next((value for trigger, value in replies.items() if trigger in str(users[-1])), reply)
+@@ -469,5 +473,5 @@
+                 args = {"schedule": "in 1m", "prompt": ROOM_TASK, "name": "AGI_GROUP"}
+                 if name == ROUTINE_TOOL:
+-                    args.update(action="create", deliver=target, wrap_response="off")
++                    args.update(action="create", deliver=target, wrap_response="off", enabled_toolsets=["fixture"])
+                 else:
+                     if target is not None:
+@@ -520,5 +524,5 @@
+                         args.update(deliver="local", prompt=ROUTINE_LOCAL)
+                     offer_tool(choice, messages, tools, ROUTINE_TOOL, args, call_id,
+-                               "DELIVERY_ONCE_DENIED", description="Schedule recurring or one-off agent tasks")
++                               "DELIVERY_ONCE_DENIED", description="Schedule reminders, follow-ups and checks: once, a few times, or recurring.")
+             elif primary and str(users[-1]).endswith(ROUTINE_LIST):
+                 call_id = "call_keep_mcp"
+@@ -565,5 +569,5 @@
+         cfg = {
+             "gateway": {"multiplex_profiles": True},
+-            "approvals": {"destructive_slash_confirm": True},
++            "approvals": {"destructive_slash_confirm": True, "approvers": ["admin"], "timeout": 8},
+             "toolsets": [], "platform_toolsets": {PLATFORM: ["memory", "skills", "cronjob", "fixture"],
+                                                  "cron": ["memory", "fixture"], "cli": []},
+@@ -1006,4 +1010,5 @@
+     loop = asyncio.get_running_loop()
+     completed = asyncio.Queue()
++    confirmed = set()
+
+     class Viewer:
+@@ -1012,4 +1017,6 @@
+         def write(self, frame, **_):
+             event = frame.get("params", {})
++            if event.get("type") == "approval.request":
++                loop.call_soon_threadsafe(completed.put_nowait, event["payload"])
+             if event.get("type") == "message.complete":
+                 loop.call_soon_threadsafe(completed.put_nowait, event["payload"])
+@@ -1033,5 +1040,12 @@
+             async with asyncio.timeout(90):
+                 while (result := await completed.get()).get("admission_id") != aid:
+-                    pass
++                    if result.get("kind") == "approval":
++                        case, = [job for job in NEWS_JOBS if job.request == text]
++                        assert result["approval_kind"] == "schedule" and "once" in result["choices"]
++                        assert result["command"] == f'<cronjob_manage> (schedule "{case.channel}")'
++                        await rpc("approval.respond", session_id=session["session_id"], choice="once",
++                                  execution_generation=result["execution_generation"], prompt_id=result["prompt_id"])
++                        assert case.channel not in confirmed
++                        confirmed.add(case.channel)
+             row = authority.persistence.admissions.get(admission_id=aid)
+             assert row.principal_id == host_owner_subject() and row.request_id == request_id
+@@ -1162,4 +1176,6 @@
+                     assert answer == "NEWS_CREATED", (case.channel, answer, [sorted(r[4]) for r in calls[first:]])
+                     assert len(phone.deliveries) == prior, "Scheduled update sent at creation"
++            assert confirmed == {job.channel for job in NEWS_JOBS if job.recurring == (kind == "desktop")}
++            print(f"PASS GUI schedule approvals {kind}", flush=True)
+     finally:
+         await connection.close()
+@@ -1897,5 +1913,40 @@
+     await exercise_proactive(turn, phone, calls, ordinary_tools)
+     await exercise_routine(turn, phone, service, calls, home, friend, ordinary_tools)
+-    await exercise_room_routines(turn, runner, phone, service, calls, friend)
++    from approval import gate
++    from gateway.platforms.base import SendResult
++    answered = []
++
++    async def fixture_card(self, card):
++        # The synthetic phone plays the owner. Use the host's real, single-use
++        # approval queue and actor checks, scoped to these three test prompts.
++        assert self is adapter and card.kind == "schedule" and "once" in card.choices
++        assert card.chat_id == SOURCE_ROOM and card.session_key.startswith("agent:main:wechat_native:group:123@chatroom:")
++        rid, session = card.request_id, card.session_key
++        entry, = [row for row in gate.list_gateway_approvals(session) if row["request_id"] == rid]
++        name = "AGI_GROUP" if len(answered) < 2 else ROOM_NEWS.channel
++        assert entry["command"] == f'<cronjob_manage> (schedule "{name}")'
++        assert rid and rid not in answered
++        assert not gate.resolve_gateway_approval_card(session, "once", rid, actor_id="alice")
++        assert gate.resolve_gateway_approval_card(session, "once", rid, actor_id="admin") == 1
++        assert not gate.resolve_gateway_approval_card(session, "once", rid, actor_id="admin")
++        answered.append(rid)
++        print("PASS synthetic owner schedule card", name, flush=True)
++        return SendResult(success=True, message_id=rid)
++
++    # A plain WeChat reply ticket cannot carry an interim approval. Exercise
++    # the unmodified adapter first. An undeliverable card must save nothing.
++    from cron import jobs
++    prompt, = [q for q, spec in ROOM_SCHEDULES.items() if spec == (ROUTINE_TOOL, "origin")]
++    with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
++        denied = await turn("admin", prompt, room=True, mention=True)
++        assert '"declined": true' in denied and '"success": false' in denied, denied
++        assert '"notify_failed": true' in denied or "did not answer" in denied, denied
++        assert not jobs.load_jobs()
++        print("PASS unavailable WeChat approval leaves no scheduled job", flush=True)
++
++    with patch.object(type(adapter), "_send_exec_approval_prompt", fixture_card):
++        await exercise_room_routines(turn, runner, phone, service, calls, friend)
++    assert len(answered) == 3
++    print("PASS three single-use owner approvals and member rejection", flush=True)
+     await exercise_progress(turn, phone, progress, model_holds)
+     await exercise_room_agent(turn, runner, phone, service, calls)

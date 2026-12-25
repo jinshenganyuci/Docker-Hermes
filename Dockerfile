@@ -41,14 +41,15 @@ RUN --mount=type=bind,source=ci,target=/input/ci,ro \
     --mount=type=bind,source=wechat-native.lock.json,target=/input/wechat-native.lock.json,ro \
     set -eu; set --; archive=/input/ci/source/wechat-native.tar.gz; \
     if [ -e "$archive" ] || [ -L "$archive" ]; then set -- --archive "$archive"; fi; \
-    /usr/local/bin/python3 -I -B /input/ci/fetch_wechat_native.py "$@" --output /extension
+    /usr/local/bin/python3 -I -B /input/ci/fetch_wechat_native.py "$@" --output /locked; \
+    /usr/local/bin/python3 -I -B /input/ci/wechat_checks.py /locked /checks --host-only
 
 FROM full AS web_deps
 RUN node apps/desktop/scripts/build-webapp.mjs --deps-only
 # Mirroring over a prepared lower layer triggers thousands of per-file copy-ups.
 # Populate a disposable workspace, keeping the frozen install out of the product.
 FROM full AS wechat
-RUN --network=none --mount=type=bind,from=wechat_source,source=/extension,target=/extension,ro \
+RUN --network=none --mount=type=bind,from=wechat_source,source=/checks/extensions/wechat-native,target=/extension,ro \
     --mount=type=bind,from=web_deps,source=/opt/hermes/.build/webapp-workspace,target=/web-deps,ro \
     --mount=type=tmpfs,target=/opt/hermes/.build \
     set -eu; echo WECHAT_NATIVE_BUILD_BEGIN; \

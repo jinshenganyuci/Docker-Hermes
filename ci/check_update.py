@@ -12,9 +12,9 @@ def main():
     mode, = sys.argv[1:]
     assert __debug__ and mode in ('external', 'builtin')
     assert os.geteuid() == 10000 and {name for _, name in socket.if_nameindex()} == {'lo'}
-    extension = Path('/extension')
     host = Path('/opt/hermes')
     builtin = mode == 'builtin'
+    extension = Path('/extension' if builtin else '/locked')
     plugins = host / 'plugins' if builtin else extension / 'plugin'
     lock = json.loads(((host if builtin else Path('/')) / 'wechat-native.lock.json').read_bytes())
     sys.path[:0] = [str(plugins), str(host)]
@@ -34,10 +34,11 @@ def main():
     assert signed['version'] == lock['plugin_version'] and package.REPO == lock['repository']
     compatibility = files[package.PLUGIN + 'compatibility.json']
     assert (plugins / 'wechat_native/compatibility.json').read_bytes() == compatibility
-    assert json.loads(compatibility)['epoch'] == 3, 'Unexpected WeChat Native host compatibility epoch'
+    assert json.loads(compatibility)['epoch'] == 4, 'Unexpected WeChat Native host compatibility epoch'
     assert lock['protocol_version'] == '1.0.0-draft.14', 'Unexpected WeChat Native protocol revision'
     assert files['ui/WechatGroups.tsx'].strip(), 'Missing signed group administration UI'
-    assert {'hermes/group_settings.py', 'hermes/group_resources.py'} <= sources.keys(), 'Missing signed group runtime'
+    assert {'hermes/group_settings.py', 'hermes/group_resources.py', 'hermes/group_exports.py',
+            'hermes/restricted.py'} <= sources.keys(), 'Missing signed group runtime'
 
     # Feed the real check route's backend only the pinned revision and its
     # signed index. No contact with the upstream branch or a running Gateway.

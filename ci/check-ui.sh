@@ -32,7 +32,7 @@ assert r['success'] and len(cases) == r['numTotalTests'] == r['numPassedTests']
 assert all(test['status'] == 'passed' for test in cases)
 suites = {Path(row['name']).name: row['assertionResults'] for row in r['testResults']}
 expected = {
-    'WechatNative.test.tsx': (43, 'pairing, updates, progress, delivery and groups'),
+    'WechatNative.test.tsx': (44, 'pairing, updates, progress, delivery and groups'),
     'WechatRoomBadge.test.tsx': (5, 'room badge'),
     'WechatRoutine.test.tsx': (4, 'routines'),
 }
@@ -47,6 +47,9 @@ assert len(updates) >= 9, 'Missing plugin update or recovery UI coverage'
 print('PASS', len(updates), 'plugin version management tests within WechatNative')
 groups = [case for case in suites['WechatNative.test.tsx']
           if 'Dedicated WeChat group profiles' in case['ancestorTitles']]
-assert len(groups) >= 6, 'Missing dedicated WeChat group profile UI coverage'
+assert len(groups) >= 7, 'Missing dedicated WeChat group profile UI coverage'
+assert {'links owner resources without exposing credentials',
+        'allows model changes and revocation while the phone is offline, without a new grant',
+        'saves manual connections with a separate approval'} <= {case['title'] for case in groups}
 print('PASS', len(groups), 'dedicated WeChat group profile tests within WechatNative')
 PY

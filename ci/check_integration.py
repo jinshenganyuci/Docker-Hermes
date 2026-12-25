@@ -7,10 +7,14 @@ import sys
 def verify(image, log):
     runs = re.findall(r'^Ran (\d+) tests in ', log, re.M)
     gateway = re.findall(r'^PASS: real gateway,.*$', log, re.M)
-    if len(runs) != 1 or int(runs[0]) < 620 or len(gateway) != 1:
+    if len(runs) != 1 or int(runs[0]) < 635 or len(gateway) != 1:
         raise ValueError('Incomplete integration or Gateway suite')
     lines = log.splitlines()
     for marker in (
+        'PASS unavailable WeChat approval leaves no scheduled job',
+        'PASS three single-use owner approvals and member rejection',
+        'PASS GUI schedule approvals webapp',
+        'PASS GUI schedule approvals desktop',
         'PASS real MCP draft with managed owner and no dispatch',
         'PASS real MCP signed dynamic Cron and duplicate retry',
         'PASS real MCP owner stdio and live revocation',
@@ -47,6 +51,16 @@ def verify(image, log):
         'test_tg_download_job_cannot_be_borrowed_by_another_member_room_or_grant',
         'test_oversize_only_public_links_and_short_download_cleanup',
         'test_no_dispatch_without_live_ticket_and_fresh_approval',
+        'test_default_catalog_bind_scoped_only_guest_no_credentials_and_rotation',
+        'test_link_accepts_only_server_reference_and_never_serializes_secrets',
+        'test_retire_live_group_purges_approval_and_caches_but_not_external_links',
+        'test_retire_busy_profile_does_not_release_claim_before_retry',
+        'test_retire_replaced_directory_stops_room_and_preserves_replacement',
+        'test_only_exact_native_text_resets',
+        'test_wire_frames_do_not_filter_normal_conversation',
+        'test_rediscovery_preserves_turn_keys_but_no_authority_in_a_separate_context',
+        'test_private_profiles_have_no_generated_folders',
+        'test_unready_speaker_never_blocks_another_and_revocation_wins',
     ):
         if cases.count(case) != 1:
             raise ValueError(f'Missing or repeated integration regression test: {case}')

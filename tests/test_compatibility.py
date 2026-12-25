@@ -53,6 +53,10 @@ class CompatibilityTests(unittest.TestCase):
 
     def test_rejects_partial_runs_and_unexpected_skips(self):
         markers = (
+            'PASS unavailable WeChat approval leaves no scheduled job',
+            'PASS three single-use owner approvals and member rejection',
+            'PASS GUI schedule approvals webapp',
+            'PASS GUI schedule approvals desktop',
             'PASS real MCP draft with managed owner and no dispatch',
             'PASS real MCP signed dynamic Cron and duplicate retry',
             'PASS real MCP owner stdio and live revocation',
@@ -85,15 +89,25 @@ class CompatibilityTests(unittest.TestCase):
             'test_tg_download_job_cannot_be_borrowed_by_another_member_room_or_grant',
             'test_oversize_only_public_links_and_short_download_cleanup',
             'test_no_dispatch_without_live_ticket_and_fresh_approval',
+            'test_default_catalog_bind_scoped_only_guest_no_credentials_and_rotation',
+            'test_link_accepts_only_server_reference_and_never_serializes_secrets',
+            'test_retire_live_group_purges_approval_and_caches_but_not_external_links',
+            'test_retire_busy_profile_does_not_release_claim_before_retry',
+            'test_retire_replaced_directory_stops_room_and_preserves_replacement',
+            'test_only_exact_native_text_resets',
+            'test_wire_frames_do_not_filter_normal_conversation',
+            'test_rediscovery_preserves_turn_keys_but_no_authority_in_a_separate_context',
+            'test_private_profiles_have_no_generated_folders',
+            'test_unready_speaker_never_blocks_another_and_revocation_wins',
         )
         evidence = markers + tuple(f'{name} (fixture) ... ok' for name in cases)
-        log = '\n'.join(evidence) + '\nRan 620 tests in 1.3s\n\nOK\nPASS: real gateway, native project filing, slow-turn progress and profile boundaries\n'
+        log = '\n'.join(evidence) + '\nRan 635 tests in 1.3s\n\nOK\nPASS: real gateway, native project filing, slow-turn progress and profile boundaries\n'
         verify('ci:amd64', log)
         for marker in evidence:
             for broken in (log.replace(marker, ''), marker + '\n' + log):
                 with self.subTest(marker=marker), self.assertRaises(ValueError):
                     verify('ci:amd64', broken)
-        for broken in (log.replace('620', '0'), log.replace('620', '619'), log.replace('OK', 'OK (skipped=1)'),
+        for broken in (log.replace('635', '0'), log.replace('635', '634'), log.replace('OK', 'OK (skipped=1)'),
                        log.replace('PASS:', 'FAIL:'), log.replace('native project filing', 'unknown'),
                        log.replace('slow-turn progress', 'unknown'), log + log):
             with self.assertRaises(ValueError):

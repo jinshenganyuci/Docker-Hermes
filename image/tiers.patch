@@ -1,6 +1,6 @@
 --- a/hermes_cli/models.py
 +++ b/hermes_cli/models.py
-@@ -1210,14 +1210,8 @@
+@@ -1211,14 +1211,8 @@
  
  
  def model_supports_fast_mode(model_id: Optional[str], *, provider: Optional[str] = None, base_url: Optional[str] = None) -> bool:
@@ -17,7 +17,7 @@
  
  
  def _is_anthropic_fast_model(model_id: Optional[str]) -> bool:
-@@ -1230,49 +1224,29 @@
+@@ -1231,48 +1225,29 @@
  
  def _fast_mode_route_supported(
      model_id: Optional[str], provider: Optional[str], base_url: Optional[str], tier: Optional[str] = None) -> bool:
@@ -31,9 +31,8 @@
 -    elif is_grok_46_family(str(model_id or "")):
 -        allowed = {"xai": "api.x.ai"}
 -    else:
--        from hermes_cli.models_fast_regions import openai_fast_region_allows
--        if openai_fast_region_allows(base_url, model_id, tier):
--            base_url = "https://api.openai.com"  # Eligibility only; the runtime URL stays regional.
+-        from hermes_cli.models_fast_regions import openai_tier_route
+-        provider, base_url = openai_tier_route(model_id, provider, base_url, tier)
 -        allowed = {"openai": "api.openai.com", "openai-api": "api.openai.com", "openai-codex": "chatgpt.com"}
 -    if provider and normalize_provider(provider) not in allowed:
 -        return False
@@ -81,7 +80,7 @@
  def _model_dedup_key(model_id: str) -> str:
 --- a/hermes_cli/inventory.py
 +++ b/hermes_cli/inventory.py
-@@ -681,9 +681,8 @@
+@@ -707,9 +707,8 @@
      for row in rows:
          slug = row.get("slug") or ""
          if slug == "moa":

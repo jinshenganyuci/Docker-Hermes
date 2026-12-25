@@ -1,10 +1,10 @@
 {
   "schema": 1,
   "repository": "jinshenganyuci/WeChat-Native",
-  "commit": "082f457d685114367699e49bc54e49aebb18d2ab",
+  "commit": "ceebb65a8f70799dbffef67fd53326853774225c",
   "path": "extensions/wechat-native",
-  "tree": "9245b42f1c5a40c8d0de3de7e9e538e388716e75",
-  "plugin_version": "0.15.0",
+  "tree": "e840229075813e0723352ead581be25780b3e1d0",
+  "plugin_version": "0.16.0",
   "protocol_version": "1.0.0-draft.14",
-  "manifest_sha256": "d8998a536bde0a4f10381933b4ca8eb9f7af1c956ce065f1e9432f66bc2abc90"
+  "manifest_sha256": "982ec535f241d3ed0d5093182a663cf6f782d0ffec9e1f3658bf3dfe0e7674ce"
 }
