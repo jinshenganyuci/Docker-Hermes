@@ -52,6 +52,35 @@ class AuditTest(unittest.TestCase):
         context.start()
         self.addCleanup(context.stop)
 
+    def test_review_sees_codex_header_and_daybreak_but_repair_scope_is_unchanged(self):
+        name = "agent/codex_service_tiers.py"
+        header = '"""Account-scoped speed and Daybreak metadata.\nOld tier wording.\n"""\n'
+        body = '\n' * 45 + 'service_tiers = []\n' + '\n' * 45 + 'def apply_daybreak(): pass\n'
+        source = header + body
+        patch_text = (f"--- a/{name}\n+++ b/{name}\n@@ -1,3 +1,3 @@\n"
+                      ' """Account-scoped speed and Daybreak metadata.\n-Old tier wording.\n'
+                      '+New tier wording.\n """\n')
+        parts = audit.review_excerpts({name: source}, patch_text)[name]
+        self.assertIn(header, "".join(parts))
+        self.assertIn("def apply_daybreak", "".join(parts))
+        self.assertNotIn("daybreak", "".join(repair.snippets(source)).lower())
+
+    @patch("ci.repair.request")
+    def test_missing_original_hunk_blocks_review_before_request(self, request):
+        name = repair.FILES[0]
+        path = self.original / name
+        old = path.read_bytes()
+        text = b"# Unrelated\n" + b"\n" * 45 + old
+        path.write_bytes(text)
+        sums = self.candidate / "before.sha256"
+        sums.write_text(sums.read_text().replace(hashlib.sha256(old).hexdigest(), hashlib.sha256(text).hexdigest()))
+        (self.candidate / "tiers.patch").write_text(
+            f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-# Unrelated\n+# Changed\n")
+        with self.assertRaises(ValueError):
+            audit.main(self.root)
+        request.assert_not_called()
+        self.assertFalse(self.output.exists())
+
     @patch("ci.repair.request")
     def test_explicit_independent_approval_on_unchanged_or_repaired_patch(self, request):
         request.return_value = self.approved.copy()

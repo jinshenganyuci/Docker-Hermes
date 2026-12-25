@@ -51,6 +51,29 @@ def verdict(response, digest):
     )
 
 
+def review_excerpts(upstream, patch):
+    """Cover each original hunk, including the Codex speed/Daybreak header.
+
+    Keep the extra read-only review context separate from the regions the
+    repair service can edit. The workflow has already verified a canonical diff.
+    """
+    codex = re.compile(repair.ANCHOR.pattern + r"|daybreak", re.I)
+    excerpts = {
+        name: repair.snippets(text, anchor=codex if name == "agent/codex_service_tiers.py" else repair.ANCHOR)
+        for name, text in upstream.items()
+    }
+    name = None
+    for section in re.split(r"(?=^--- a/|^@@ -)", patch, flags=re.M):
+        if section.startswith("--- a/"):
+            name = section.splitlines()[0][6:]
+            repair.require(name in excerpts)
+        elif section.startswith("@@ -"):
+            lines = section.splitlines(keepends=True)[1:]
+            original = "".join(line[1:] for line in lines if not line.startswith("+"))
+            repair.require(name is not None and original and any(original in part for part in excerpts[name]))
+    return excerpts
+
+
 def review_context(candidate, image, source, desktop, revision, digest):
     repair.require(BASE.fullmatch(desktop) and HEX40.fullmatch(revision) and HEX64.fullmatch(digest))
     candidate_patch = repair.read(candidate / "tiers.patch", repair.PATCH_LIMIT)
@@ -73,7 +96,7 @@ def review_context(candidate, image, source, desktop, revision, digest):
         "candidate_after_hashes": after,
         "reference_patch": reference if candidate_patch != reference else "Identical to candidate_patch.",
         "unchanged_offline_test": repair.read(image / "test_tiers.py", 32 * 1024),
-        "upstream_speed_context": {name: repair.snippets(text) for name, text in upstream.items()},
+        "upstream_speed_context": review_excerpts(upstream, candidate_patch),
     }, ensure_ascii=False)
     repair.require(len(context.encode()) <= CONTEXT_LIMIT)
     return context
@@ -87,7 +110,13 @@ def main(root=None):
     context = review_context(candidate, root / "image", Path(os.environ["RUNNER_TEMP"]).resolve() / "original",
                              os.environ["DESKTOP"], os.environ["GITHUB_SHA"], digest)
     settings, _ = repair.service_settings(context)
-    response = repair.request(context, *settings, instructions=INSTRUCTIONS)
+    try:
+        response = repair.request(context, *settings, instructions=INSTRUCTIONS)
+    except Exception:
+        print("Review service request or response processing failed.", file=sys.stderr)
+        raise
+    if isinstance(response, dict) and response.get("decision") == "reject":
+        print("Reviewer returned a rejection.", file=sys.stderr)
     repair.require(verdict(response, digest) and digest == fingerprint(candidate))
     # Do not put reviewer text, source, service configuration, or API error bodies in any logs.
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:

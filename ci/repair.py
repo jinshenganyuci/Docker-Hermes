@@ -84,12 +84,12 @@ def replay(originals, patch):
     return result, missing
 
 
-def snippets(source):
+def snippets(source, *, anchor=ANCHOR):
     """Only send the speed-related regions of the four pinned paths."""
     lines = source.splitlines(keepends=True)
     ranges = []
     for n, line in enumerate(lines):
-        if not ANCHOR.search(line):
+        if not anchor.search(line):
             continue
         start, end = max(0, n - 20), n + 21
         if ranges and ranges[-1][1] >= start:
