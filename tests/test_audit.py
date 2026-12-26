@@ -125,6 +125,53 @@ class AuditTest(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     @patch("ci.repair.http.client.HTTPSConnection")
+    def test_review_requests_one_complete_json_response(self, connection):
+        response = connection.return_value.getresponse.return_value
+        response.status = 200
+        response.getheader.return_value = "application/json; charset=utf-8"
+        response.read.return_value = json.dumps({
+            "status": "completed", "output": [
+                {"type": "reasoning", "status": "completed"},
+                {"type": "message", "role": "assistant", "status": "completed",
+                 "content": [{"type": "output_text", "text": json.dumps(self.approved)}]},
+            ],
+        }).encode()
+        audit.main(self.root)
+        self.assertEqual(self.output.read_text(), f"approved={self.digest}\n")
+        connection.return_value.request.assert_called_once()
+        call = connection.return_value.request.call_args
+        body = json.loads(call.kwargs["body"])
+        self.assertIs(body["stream"], False)
+        self.assertIs(body["store"], False)
+        self.assertEqual(body["instructions"], audit.INSTRUCTIONS)
+        self.assertEqual(call.kwargs["headers"]["Accept"], "application/json")
+        self.assertEqual(json.loads(body["input"][0]["content"][0]["text"])["candidate_sha256"], self.digest)
+        response.read.assert_called_once_with(repair.RESPONSE_LIMIT + 1)
+
+    @patch("ci.repair.http.client.HTTPSConnection")
+    def test_single_json_review_still_fails_closed(self, connection):
+        response = connection.return_value.getresponse.return_value
+        response.status = 200
+        response.getheader.return_value = "application/json"
+        valid = {"status": "completed", "output_text": json.dumps(self.approved)}
+        for data in (
+            json.dumps(valid).encode()[:-1],
+            json.dumps(dict(valid, status="incomplete")).encode(),
+            json.dumps(dict(valid, error={"code": "upstream_error"})).encode(),
+            json.dumps(dict(valid, output_text=json.dumps(dict(self.approved, decision="reject")))).encode(),
+            json.dumps(dict(valid, output_text=json.dumps(dict(self.approved, candidate_sha256="0" * 64)))).encode(),
+            json.dumps(dict(valid, output=[{"type": "message", "content": [{"type": "refusal"}]}])).encode(),
+            json.dumps(valid).encode() + b" " * repair.RESPONSE_LIMIT,
+        ):
+            with self.subTest(length=len(data)):
+                connection.return_value.request.reset_mock()
+                response.read.return_value = data
+                with self.assertRaises(ValueError):
+                    audit.main(self.root)
+                connection.return_value.request.assert_called_once()
+                self.assertFalse(self.output.exists())
+
+    @patch("ci.repair.http.client.HTTPSConnection")
     def test_review_errors_are_categorized_without_disclosing_service_data(self, connection):
         for status, kind, data, category in (
             (503, "text/plain", "fixture-auth", "HTTP 503"),

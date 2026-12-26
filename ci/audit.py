@@ -111,7 +111,10 @@ def main(root=None):
                              os.environ["DESKTOP"], os.environ["GITHUB_SHA"], digest)
     settings, _ = repair.service_settings(context)
     try:
-        response = repair.request(context, *settings, instructions=INSTRUCTIONS)
+        # Review needs one complete verdict. Request a single JSON response
+        # so intermediary progress events cannot interrupt the review. The
+        # same strict parser still checks any stream returned by a proxy.
+        response = repair.request(context, *settings, instructions=INSTRUCTIONS, stream=False)
     except Exception as exc:
         print("Review service failure:", repair.failure_category(exc), file=sys.stderr)
         raise

@@ -311,23 +311,23 @@ def service_settings(context):
     return settings, host
 
 
-def request(context, base, key, model, effort, *, instructions=INSTRUCTIONS):
+def request(context, base, key, model, effort, *, instructions=INSTRUCTIONS, stream=True):
     endpoint = urlsplit(base)
     require(endpoint.scheme == "https" and endpoint.hostname and not endpoint.query
             and not endpoint.fragment and endpoint.username is None and endpoint.password is None)
     require(all(v.strip() and not re.search(r"[\x00-\x1f\x7f]", v) for v in (base, key, model, effort)))
     # Direct HTTPS rejects redirects, ignores proxy environment variables, and verifies TLS.
-    conn = http.client.HTTPSConnection(endpoint.hostname, endpoint.port or 443, timeout=240,
+    conn = http.client.HTTPSConnection(endpoint.hostname, endpoint.port or 443, timeout=240 if stream else 480,
                                        context=ssl.create_default_context())
     try:
         body = json.dumps({
             "model": model, "reasoning": {"effort": effort}, "instructions": instructions,
             "input": [{"role": "user", "content": [{"type": "input_text", "text": context}]}],
-            "stream": True, "store": False,
+            "stream": stream, "store": False,
         }).encode()
         conn.request("POST", endpoint.path.rstrip("/") + "/responses", body=body, headers={
             "Authorization": "Bearer " + key, "Content-Type": "application/json",
-            "Accept": "text/event-stream, application/json",
+            "Accept": "text/event-stream, application/json" if stream else "application/json",
         })
         response = conn.getresponse()
         if response.status != 200:
