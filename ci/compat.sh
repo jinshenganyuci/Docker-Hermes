@@ -25,8 +25,7 @@ if [[ $gate == image-dependencies ]]; then
 fi
 locked="$work/verified"
 bash ci/wechat-source.sh "$locked"
-python3 -I -B ci/wechat_checks.py "$locked" "$work" --host-only
-extension="$work/extensions/wechat-native"
+extension="$locked"
 docker image inspect "$DESKTOP" >/dev/null 2>&1 || docker pull -q "$DESKTOP"
 run=(docker run --rm --pull never --security-opt no-new-privileges --entrypoint /bin/bash -w /opt/hermes)
 offline=("${run[@]}" --network none -v "$extension:/extension:ro" -v "$PWD/ci:/ci:ro")
@@ -61,7 +60,8 @@ fi
 case $gate in
     wechat-cron)
         group=cron
-        paths=(cron/jobs.py cron/job_definition.py cron/scheduler_delivery.py hermes_cli/web_server_cron.py)
+        paths=(cron/jobs.py cron/job_definition.py cron/scheduler_delivery.py hermes_cli/web_server_cron.py
+               cron/delivery_outcome.py tools/cronjob_consent.py tools/cronjob_tools.py)
         ;;
     wechat-runtime)
         group=projects

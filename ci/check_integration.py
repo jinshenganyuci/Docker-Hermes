@@ -7,10 +7,15 @@ import sys
 def verify(image, log):
     runs = re.findall(r'^Ran (\d+) tests in ', log, re.M)
     gateway = re.findall(r'^PASS: real gateway,.*$', log, re.M)
-    if len(runs) != 1 or int(runs[0]) < 635 or len(gateway) != 1:
+    if len(runs) != 1 or int(runs[0]) < 648 or len(gateway) != 1:
         raise ValueError('Incomplete integration or Gateway suite')
     lines = log.splitlines()
     for marker in (
+        'PASS live tool-tail steering with two corrections and PNG in current turn',
+        'PASS unconsumed WeChat steer restored once on its own reply ticket',
+        'PASS visible failed delivery TG_REJECT_AUTO',
+        'PASS visible failed delivery TG_REJECT_TOOL',
+        'PASS visible failed delivery TG_REJECT_MCP',
         'PASS unavailable WeChat approval leaves no scheduled job',
         'PASS three single-use owner approvals and member rejection',
         'PASS GUI schedule approvals webapp',
@@ -34,9 +39,21 @@ def verify(image, log):
     ):
         if lines.count(marker) != 1:
             raise ValueError(f'Missing or repeated integration check: {marker}')
-    # Require evidence from the updater, quote and public group regression cases.
+    # Require evidence from scheduling, steering, updates, quotes and group isolation.
     cases = re.findall(r'^(test_\w+) \(', log, re.M)
     for case in (
+        'test_real_manage_interface_releases_consent_lock_before_phone_lookup',
+        'test_stale_proposal_does_not_overwrite_a_concurrent_update_or_deletion',
+        'test_verified_108_111_and_future_optional_fields',
+        'test_denied_send_is_recorded_even_if_a_model_then_returns_silent',
+        'test_partial_unknown_and_success_result_tracking',
+        'test_buffered_and_returned_steers_are_available_for_followup_exactly_once',
+        'test_dispatched_steer_never_replays_even_if_response_was_lost',
+        'test_no_command_other_user_room_or_new_grant_can_steer',
+        'test_withdraws_revoked_lease_before_model_request_without_dropping_unrelated_steer',
+        'test_fifo_when_tool_finishes_during_image_transfer_before_reset',
+        'test_text_model_uses_session_vision_with_no_cache_path_in_supplement',
+        'test_default_resource_layout_with_local_bridge_and_legacy_headers',
         'test_local_status_check_install_and_rollback_without_pairing',
         'test_agent_turns_and_children_cannot_install_code',
         'test_process_compatibility_failure_does_not_rewrite_selection',

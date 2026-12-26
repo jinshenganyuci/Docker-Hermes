@@ -41,25 +41,20 @@ RUN --mount=type=bind,source=ci,target=/input/ci,ro \
     --mount=type=bind,source=wechat-native.lock.json,target=/input/wechat-native.lock.json,ro \
     set -eu; set --; archive=/input/ci/source/wechat-native.tar.gz; \
     if [ -e "$archive" ] || [ -L "$archive" ]; then set -- --archive "$archive"; fi; \
-    /usr/local/bin/python3 -I -B /input/ci/fetch_wechat_native.py "$@" --output /locked; \
-    /usr/local/bin/python3 -I -B /input/ci/wechat_checks.py /locked /checks --host-only
+    /usr/local/bin/python3 -I -B /input/ci/fetch_wechat_native.py "$@" --output /locked
 
 FROM full AS web_deps
 RUN node apps/desktop/scripts/build-webapp.mjs --deps-only
 # Mirroring over a prepared lower layer triggers thousands of per-file copy-ups.
 # Populate a disposable workspace, keeping the frozen install out of the product.
 FROM full AS wechat
-RUN --network=none --mount=type=bind,from=wechat_source,source=/checks/extensions/wechat-native,target=/extension,ro \
+RUN --network=none --mount=type=bind,from=wechat_source,source=/locked,target=/extension,ro \
     --mount=type=bind,from=web_deps,source=/opt/hermes/.build/webapp-workspace,target=/web-deps,ro \
     --mount=type=tmpfs,target=/opt/hermes/.build \
     set -eu; echo WECHAT_NATIVE_BUILD_BEGIN; \
     cp -a /web-deps .build/webapp-workspace; \
     python3 -B /extension/runtime/cron_patch.py /opt/hermes /output/runtime; \
-    test "$(find /output/runtime -type f | wc -l)" -eq 10; \
-    for file in cron/jobs.py cron/job_definition.py cron/scheduler.py cron/scheduler_prompt.py \
-        cron/scheduler_delivery.py hermes_cli/web_server_cron.py gateway/session_recovery.py \
-        gateway/run_turn.py gateway/session_execution.py tui_gateway/methods_projects.py; do \
-        test -s "/output/runtime/$file"; done; \
+    test "$(find /output/runtime -type f | wc -l)" -eq 14; \
     python3 -B /extension/ui/apply.py apps/desktop; \
     cmp /extension/ui/WechatGroups.tsx apps/desktop/src/app/messaging/WechatGroups.tsx; \
     rm -rf apps/desktop/dist-webapp; \
@@ -74,12 +69,18 @@ RUN --network=none --mount=type=bind,from=wechat_source,source=/checks/extension
     echo WECHAT_NATIVE_BUILD_PASSED
 
 FROM full AS release
-# Keep the eight host originals needed to reproduce the ten runtime overlays.
+# Back up exactly the same fourteen stock files that the runtime replaces.
 # A standalone bundle registers the platform only after explicit opt-in + pairing.
-RUN --network=none set -eu; test ! -e plugins/wechat_native; \
-    mkdir /opt/wn-upstream; cp --parents cron/jobs.py cron/job_definition.py cron/scheduler_delivery.py \
-        hermes_cli/web_server_cron.py gateway/session_recovery.py gateway/run_turn.py \
-        gateway/session_execution.py tui_gateway/methods_projects.py /opt/wn-upstream/; \
+RUN --network=none --mount=type=bind,from=wechat,source=/output/runtime,target=/runtime,ro \
+    set -eu; test ! -e plugins/wechat_native; \
+    set -- cron/jobs.py cron/job_definition.py cron/scheduler.py cron/scheduler_prompt.py \
+        cron/scheduler_delivery.py cron/delivery_outcome.py hermes_cli/web_server_cron.py \
+        tools/cronjob_consent.py tools/cronjob_tools.py gateway/session_recovery.py \
+        gateway/run_turn.py gateway/session_execution.py tui_gateway/methods_projects.py \
+        agent/interrupt_control.py; \
+    test "$#" -eq 14; \
+    for file in "$@"; do test -s "/runtime/$file"; test ! -L "/runtime/$file"; done; \
+    mkdir /opt/wn-upstream; cp --parents "$@" /opt/wn-upstream/; \
     chmod -R a+rX,go-w /opt/wn-upstream; \
     rm -rf apps/desktop/dist-webapp; echo 1 > .wechat-native-builtin
 COPY --chmod=0644 wechat-native.lock.json /opt/hermes/wechat-native.lock.json

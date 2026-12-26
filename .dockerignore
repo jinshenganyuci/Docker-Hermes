@@ -11,8 +11,6 @@
 !ci/
 ci/**
 !ci/fetch_wechat_native.py
-!ci/wechat_checks.py
-!ci/wechat-host.patch
 !ci/source/
 ci/source/**
 !ci/source/README.md

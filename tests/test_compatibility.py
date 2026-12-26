@@ -53,6 +53,11 @@ class CompatibilityTests(unittest.TestCase):
 
     def test_rejects_partial_runs_and_unexpected_skips(self):
         markers = (
+            'PASS live tool-tail steering with two corrections and PNG in current turn',
+            'PASS unconsumed WeChat steer restored once on its own reply ticket',
+            'PASS visible failed delivery TG_REJECT_AUTO',
+            'PASS visible failed delivery TG_REJECT_TOOL',
+            'PASS visible failed delivery TG_REJECT_MCP',
             'PASS unavailable WeChat approval leaves no scheduled job',
             'PASS three single-use owner approvals and member rejection',
             'PASS GUI schedule approvals webapp',
@@ -75,6 +80,18 @@ class CompatibilityTests(unittest.TestCase):
             'PASS owner room schedule cronjob_manage wechat_native:123@chatroom one delayed file to native origin',
         )
         cases = (
+            'test_real_manage_interface_releases_consent_lock_before_phone_lookup',
+            'test_stale_proposal_does_not_overwrite_a_concurrent_update_or_deletion',
+            'test_verified_108_111_and_future_optional_fields',
+            'test_denied_send_is_recorded_even_if_a_model_then_returns_silent',
+            'test_partial_unknown_and_success_result_tracking',
+            'test_buffered_and_returned_steers_are_available_for_followup_exactly_once',
+            'test_dispatched_steer_never_replays_even_if_response_was_lost',
+            'test_no_command_other_user_room_or_new_grant_can_steer',
+            'test_withdraws_revoked_lease_before_model_request_without_dropping_unrelated_steer',
+            'test_fifo_when_tool_finishes_during_image_transfer_before_reset',
+            'test_text_model_uses_session_vision_with_no_cache_path_in_supplement',
+            'test_default_resource_layout_with_local_bridge_and_legacy_headers',
             'test_local_status_check_install_and_rollback_without_pairing',
             'test_agent_turns_and_children_cannot_install_code',
             'test_process_compatibility_failure_does_not_rewrite_selection',
@@ -101,13 +118,13 @@ class CompatibilityTests(unittest.TestCase):
             'test_unready_speaker_never_blocks_another_and_revocation_wins',
         )
         evidence = markers + tuple(f'{name} (fixture) ... ok' for name in cases)
-        log = '\n'.join(evidence) + '\nRan 635 tests in 1.3s\n\nOK\nPASS: real gateway, native project filing, slow-turn progress and profile boundaries\n'
+        log = '\n'.join(evidence) + '\nRan 648 tests in 1.3s\n\nOK\nPASS: real gateway, native project filing, slow-turn progress and profile boundaries\n'
         verify('ci:amd64', log)
         for marker in evidence:
             for broken in (log.replace(marker, ''), marker + '\n' + log):
                 with self.subTest(marker=marker), self.assertRaises(ValueError):
                     verify('ci:amd64', broken)
-        for broken in (log.replace('635', '0'), log.replace('635', '634'), log.replace('OK', 'OK (skipped=1)'),
+        for broken in (log.replace('648', '0'), log.replace('648', '647'), log.replace('OK', 'OK (skipped=1)'),
                        log.replace('PASS:', 'FAIL:'), log.replace('native project filing', 'unknown'),
                        log.replace('slow-turn progress', 'unknown'), log + log):
             with self.assertRaises(ValueError):
@@ -118,15 +135,21 @@ class CompatibilityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify('ci:amd64', broken)
 
-    def test_eight_pristine_runtime_backups_and_two_disjoint_gates(self):
+    def test_fourteen_pristine_runtime_backups_and_two_disjoint_gates(self):
         docker = (ROOT / 'Dockerfile').read_text()
         script = (ROOT / 'ci/compat.sh').read_text()
         cron = {'cron/jobs.py', 'cron/job_definition.py', 'cron/scheduler_delivery.py',
-                'hermes_cli/web_server_cron.py'}
+                'hermes_cli/web_server_cron.py', 'cron/delivery_outcome.py',
+                'tools/cronjob_consent.py', 'tools/cronjob_tools.py'}
         projects = {'gateway/session_recovery.py', 'tui_gateway/methods_projects.py'}
-        files = docker.split('cp --parents ', 1)[1].split(' /opt/wn-upstream/', 1)[0]
-        group_agent = {'gateway/run_turn.py', 'gateway/session_execution.py'}
-        self.assertCountEqual(files.replace(chr(92), '').split(), cron | projects | group_agent)
+        release = docker.split('FROM full AS release', 1)[1]
+        files = release.split('set -- ', 1)[1].split(';', 1)[0].replace(chr(92), '').split()
+        full_only = {'gateway/run_turn.py', 'gateway/session_execution.py', 'agent/interrupt_control.py',
+                     'cron/scheduler.py', 'cron/scheduler_prompt.py'}
+        self.assertCountEqual(files, cron | projects | full_only)
+        self.assertEqual(len(files), 14)
+        self.assertIn('cp --parents "$@" /opt/wn-upstream/', release)
+        self.assertIn('test -s "/runtime/$file"', release)
         for gate, group, paths in [('wechat-cron', 'cron', cron), ('wechat-runtime', 'projects', projects)]:
             block = script.split('    ' + gate + ')', 1)[1].split(';;', 1)[0]
             self.assertIn('group=' + group, block)
