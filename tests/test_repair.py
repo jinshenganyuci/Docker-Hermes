@@ -68,11 +68,15 @@ class RepairTest(unittest.TestCase):
         conn = factory.return_value
         message = {"type": "message", "content": [{"type": "output_text", "text": json.dumps(SAMPLE)}]}
         conn.getresponse.return_value = Response(json.dumps({"status": "completed", "output": [message]}))
-        self.assertEqual(repair.request("fixture", *SETTINGS), SAMPLE)
+        self.assertEqual(repair.request("fixture", *SETTINGS, stream=False), SAMPLE)
+        conn.request.assert_called_once()
+        self.assertEqual(factory.call_args.kwargs["timeout"], 480)
         self.assertEqual(factory.call_args.args, ("bridge.invalid", 443))
         self.assertEqual(factory.call_args.kwargs["context"].verify_mode, ssl.CERT_REQUIRED)
         self.assertEqual(conn.request.call_args.args, ("POST", "/v1/responses"))
         body = json.loads(conn.request.call_args.kwargs["body"])
+        self.assertIs(body["stream"], False)
+        self.assertEqual(conn.request.call_args.kwargs["headers"]["Accept"], "application/json")
         self.assertFalse(body["store"])
         self.assertEqual(body["reasoning"]["effort"], SETTINGS[3])
         self.assertEqual(body["model"], SETTINGS[2])
@@ -210,6 +214,7 @@ class RepairTest(unittest.TestCase):
             ]):
                 repair.main()
                 self.assertEqual(output.read_text(), diff(NAME) + previous.read_text())
+                self.assertIs(ask.call_args.kwargs.get("stream"), False)
                 self.assertEqual(json.loads(ask.call_args.args[0])["diagnostics"], "AssertionError: mismatch")
                 with self.assertRaises(ValueError):
                     repair.main()

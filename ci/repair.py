@@ -395,7 +395,7 @@ def main():
     })
     require(len(context) <= 160 * 1024)
     settings, host = service_settings(context)
-    proposal = request(context, *settings)
+    proposal = request(context, *settings, stream=False)
     patch = render(originals, partial, excerpts, proposal)
     require(not any(v.lower() in patch.lower() for v in (*settings, host)))
     with args.output.open("x", encoding="utf-8", newline="\n") as fp:
