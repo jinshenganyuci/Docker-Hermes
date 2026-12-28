@@ -34,7 +34,7 @@ def main():
     assert signed['version'] == lock['plugin_version'] and package.REPO == lock['repository']
     compatibility = files[package.PLUGIN + 'compatibility.json']
     assert (plugins / 'wechat_native/compatibility.json').read_bytes() == compatibility
-    assert json.loads(compatibility)['epoch'] == 5, 'Unexpected WeChat Native host compatibility epoch'
+    assert json.loads(compatibility)['epoch'] == 6, 'Unexpected WeChat Native host compatibility epoch'
     assert lock['protocol_version'] == '1.0.0-draft.14', 'Unexpected WeChat Native protocol revision'
     assert files['ui/WechatGroups.tsx'].strip(), 'Missing signed group administration UI'
     assert {'hermes/group_settings.py', 'hermes/group_resources.py', 'hermes/group_exports.py',

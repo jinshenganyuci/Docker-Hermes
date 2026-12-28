@@ -19,7 +19,7 @@ class InventoryTests(unittest.TestCase):
             path.write_text(text)
         self.file = Path('plugin/wechat_native/compatibility.json')
         (self.src / self.file).parent.mkdir(parents=True)
-        (self.src / self.file).write_text('{"epoch": 5}')
+        (self.src / self.file).write_text('{"epoch": 6}')
 
     def test_stages_contract_without_changing_locked_source(self):
         stage(self.src, self.output)
