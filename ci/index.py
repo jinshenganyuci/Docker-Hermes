@@ -1,11 +1,13 @@
-"""Only promote the two exact, immutable native images that passed tests."""
-import hashlib
+"""Promote the single verified Linux AMD64 manifest without wrapping it in an index."""
 import json
 import os
 import re
 import subprocess
 
-from resolve import targets, call, verify_images
+if __package__:
+    from .resolve import call, published_entries, verify_images
+else:
+    from resolve import call, published_entries, verify_images
 
 
 def main():
@@ -18,32 +20,26 @@ def main():
         raise ValueError("Unexpected target")
     if json.loads(call("gh","api","repos/"+repo+"/git/ref/heads/main"))["object"]["sha"] != sha:
         raise SystemExit("Not the current main commit")
-    prefix = ["docker","buildx","imagetools"]
-    items = {}
-    for arch in ("amd64","arm64"):
-        raw = call(*prefix, "inspect","--raw",image+":ci-"+os.environ["RUN_KEY"]+"-"+arch)
-        if "layers" not in json.loads(raw):
-            raise ValueError("Expected single platform image")
-        items[arch]="sha256:"+hashlib.sha256(raw).hexdigest()
-    verify_images(image, items, version, sha, base)
-    cmd = prefix+["create"]
-    tags = [version, "sha-"+sha[:12], "latest"]
-    for tag in tags:
-        cmd += ["-t",image+":"+tag]
-    preview = json.loads(call(*(prefix+["create","--dry-run"]+[image+"@"+i for i in items.values()])))
-    if targets(preview) != items or len(preview["manifests"]) != 2:
+    prefix = ["docker", "buildx", "imagetools"]
+    staged = image + ":ci-" + os.environ["RUN_KEY"] + "-amd64"
+    raw = call(*prefix, "inspect", "--raw", staged)
+    entries = published_entries(raw)
+    verify_images(image, entries, version, sha, base)
+    digest = entries["amd64"]
+    source = image + "@" + digest
+    create = prefix + ["create", "--prefer-index=false"]
+    preview = call(*create, "--dry-run", source)
+    if json.loads(preview) != json.loads(raw):
         raise ValueError("Manifest preview mismatch")
-    subprocess.run(cmd+[image+"@"+i for i in items.values()],check=True)
-    indices=[]
+    tags = [version, "sha-" + sha[:12], "latest"]
     for tag in tags:
-        raw = call(*prefix,"inspect","--raw",image+":"+tag)
-        index = json.loads(raw)
-        if targets(index)!=items or len(index["manifests"])!=2:
-            raise ValueError("Published index mismatch")
-        indices.append(hashlib.sha256(raw).hexdigest())
-        print(image+":"+tag, "linux/amd64 linux/arm64", "sha256:"+indices[-1])
-    if len(set(indices))!=1:
-        raise ValueError("Inconsistent tag digests")
+        create += ["-t", image + ":" + tag]
+    subprocess.run([*create, source], check=True)
+    for tag in tags:
+        ref = image + ":" + tag
+        if call(*prefix, "inspect", "--raw", ref) != raw:
+            raise ValueError("Published manifest differs from the tested image: " + ref)
+        print(ref, "linux/amd64", digest)
 
 
 if __name__=="__main__":

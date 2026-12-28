@@ -19,10 +19,11 @@ class PolicyTests(unittest.TestCase):
     def test_platforms(self):
         items = [{"platform":{"os":"linux","architecture":arch},"digest":"sha256:"+c*64}
                  for arch,c in [("amd64","a"),("arm64","b")]]
-        self.assertEqual(set(resolve.targets({"manifests":items})),{"amd64","arm64"})
-        for wrong in [items[:1],items+[items[0]]]:
+        for valid in (items, items[:1]):
+            resolve.require_amd64({"manifests": valid})
+        for wrong in (items[1:], items+[items[0]], [dict(items[0], digest="unknown")]):
             with self.assertRaises(ValueError):
-                resolve.targets({"manifests":wrong})
+                resolve.require_amd64({"manifests":wrong})
 
     @patch.dict(os.environ, {"GITHUB_EVENT_NAME":"schedule","GITHUB_SHA":"test","GITHUB_REPOSITORY":"owner/example"})
     def test_schedule(self):
@@ -35,13 +36,14 @@ class PolicyTests(unittest.TestCase):
                 "org.opencontainers.image.version":"v99.42.7-full-r3","local.hermes.tiers":"all-v3",
                 "local.hermes.wechat-native":wechat}}}).encode()
         pr={"head":{"repo":{"full_name":"Owner/Example"},"ref":"repair/v99.42.7-"+digest[7:23]+"-314-2"}}
-        for arm,prs,want in ((child("arm64"),None,"false"),(child("arm64","old"),[],"true"),
-                             (child("arm64",wechat=""),[],"true"),
-                             (child("amd64"),[],"true"),(child("arm64","old"),[pr],"false")):
+        single = b'{"layers":[{}]}'
+        for config,prs,want in ((child("amd64"),None,"false"),(child("amd64","old"),[],"true"),
+                                (child("amd64",wechat=""),[],"true"),
+                                (child("wrong"),[],"true"),(child("amd64","old"),[pr],"false")):
             with TemporaryDirectory() as tmp:
                 f=Path(tmp)/"result"
                 with patch.dict(os.environ, {"GITHUB_OUTPUT":str(f)}), patch.object(resolve,"call",
-                    side_effect=[b'{"tag_name":"v99.42.7"}',raw,raw,raw,child("amd64"),arm,json.dumps(prs).encode()]),patch("builtins.print",wraps=print):
+                    side_effect=[b'{"tag_name":"v99.42.7"}',raw,single,single,config,json.dumps(prs).encode()]),patch("builtins.print",wraps=print):
                     resolve.main()
                 self.assertIn("build="+want, f.read_text().splitlines())
 

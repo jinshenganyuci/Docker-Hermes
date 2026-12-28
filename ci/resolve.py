@@ -11,23 +11,18 @@ def call(*args):
     return subprocess.check_output(args, timeout=120)
 
 
-def targets(index):
-    entries = {}
-    for item in index["manifests"]:
-        p = item.get("platform", {})
-        arch = p.get("architecture")
-        if p.get("os") == "linux" and arch in ("amd64", "arm64"):
-            if arch in entries or not re.fullmatch(r"sha256:[a-f0-9]{64}", item["digest"]):
-                raise ValueError("Ambiguous platform")
-            entries[arch] = item["digest"]
-    if set(entries) != {"amd64", "arm64"}:
-        raise ValueError("Both Linux architectures are required")
-    return entries
+def require_amd64(index):
+    """The official Desktop index may also contain unrelated platforms."""
+    matches = [item["digest"] for item in index["manifests"]
+               if item.get("platform", {}).get("os") == "linux"
+               and item["platform"].get("architecture") == "amd64"]
+    if len(matches) != 1 or not re.fullmatch(r"sha256:[a-f0-9]{64}", matches[0]):
+        raise ValueError("Expected a unique Linux AMD64 image")
 
 
 def verify_images(image, entries, version, sha, base):
-    # docker save/load may produce a Docker v2 list without OCI index annotations.
-    # The labels are part of each immutable child image config on both formats.
+    if set(entries) != {"amd64"}:
+        raise ValueError("Only linux/amd64 may be published")
     for arch, child in entries.items():
         raw = call("docker", "buildx", "imagetools", "inspect", "--format",
                    "{{json .Image}}", image+"@"+child)
@@ -79,16 +74,12 @@ def debian_release(marker, digest, event):
     return marker == digest
 
 
-def published_entries(raw, debian):
+def published_entries(raw):
+    """GHCR holds one native manifest. verify_images checks its platform and labels."""
     doc = json.loads(raw)
-    if debian:
-        if not doc.get('layers') or 'manifests' in doc:
-            raise ValueError('Expected one platform manifest for the Debian handoff')
-        # verify_images checks the actual OS, architecture, source and base labels.
-        return {'amd64': 'sha256:' + hashlib.sha256(raw).hexdigest()}
-    if len(doc['manifests']) != 2:
-        raise ValueError('Unexpected number of platforms')
-    return targets(doc)
+    if not isinstance(doc, dict) or not isinstance(doc.get("layers"), list) or not doc["layers"] or "manifests" in doc:
+        raise ValueError("Expected one platform manifest")
+    return {"amd64": "sha256:" + hashlib.sha256(raw).hexdigest()}
 
 
 def main():
@@ -96,7 +87,7 @@ def main():
     desktop = "docker.io/nousresearch/hermes-agent:" + version + "-desktop"
     raw = call("docker", "buildx", "imagetools", "inspect", "--raw", desktop)
     digest = "sha256:" + hashlib.sha256(raw).hexdigest()
-    targets(json.loads(raw))
+    require_amd64(json.loads(raw))
     debian = debian_release(os.environ.get('DEBIAN_AMD64', ''), digest, os.environ.get('GITHUB_EVENT_NAME'))
     expected = os.environ.get("EXPECTED_SHA", ""), os.environ.get("EXPECTED_DESKTOP", "")
     if any(expected) and expected != (os.environ["GITHUB_SHA"], desktop+"@"+digest):
@@ -113,7 +104,7 @@ def main():
         try:
             manifests = [call("docker","buildx","imagetools","inspect","--raw",image+":"+t) for t in ("latest", tag)]
             if manifests[0] == manifests[1]:
-                entries = published_entries(manifests[0], debian)
+                entries = published_entries(manifests[0])
                 verify_images(image, entries, tag, os.environ["GITHUB_SHA"], digest)
                 build = False
         except (subprocess.SubprocessError, KeyError, ValueError):
@@ -125,8 +116,7 @@ def main():
                 print("An open repair PR already tracks this exact desktop digest.")
                 build = False
     values = dict(version=version, desktop=desktop+"@"+digest, digest=digest, image=image,
-                  tag=tag, key=key, build=str(build).lower(), debian_amd64=str(debian).lower(),
-                  comparison='amd64-recheck' if debian else 'arm64')
+                  tag=tag, key=key, build=str(build).lower(), debian_amd64=str(debian).lower())
     for k,v in values.items():
         print(k+"="+v)
     if os.environ.get("GITHUB_OUTPUT"):

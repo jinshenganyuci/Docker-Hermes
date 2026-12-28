@@ -55,7 +55,7 @@ def main():
     api("git/refs",{"ref":"refs/heads/"+head,"sha":commit})
     url = os.environ["GITHUB_SERVER_URL"]+"/"+os.environ["GITHUB_REPOSITORY"]+"/actions/runs/"+os.environ["GITHUB_RUN_ID"]
     pr = api("pulls", {"title":title,"head":head,"base":"main","draft":True,
-          "body":"AI-assisted compatibility candidate. The offline checks passed on both Linux architectures. "
+          "body":"AI-assisted compatibility candidate. The offline checks passed on two independent Linux AMD64 runners. "
                  "Automatic merge requires independent AI approval and all checks on these exact files.\n\n"
                  "Official image: `"+os.environ["DESKTOP"]+"`\n\n[Validation run]("+url+")"})
     if not (type(pr["number"]) is int and pr["number"] > 0 and re.fullmatch(r"[a-f0-9]{40}", commit)

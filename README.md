@@ -4,7 +4,7 @@
 
 以 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) 的稳定版 Desktop 为基础，构建独立维护的 **full-r3** 全能镜像。单容器保留官方 Gateway、Webapp、定时调度与虚拟桌面入口。本项目与上游官方发行版独立。
 
-> 微信 0.18.0 对应 Hermes 1.1.2。请在 [Desktop builds](https://github.com/jinshenganyuci/Docker-Hermes/actions/workflows/desktop.yml) 确认发布成功后再升级。旧版 `v1.1.1-full-r3` 只提供 `linux/amd64`。
+> 微信 0.18.0 对应 Hermes 1.1.2。请在 [Desktop builds](https://github.com/jinshenganyuci/Docker-Hermes/actions/workflows/desktop.yml) 确认发布成功后再升级。所有自动构建、测试和发布仅面向 `linux/amd64`。
 
 ## 首次使用
 
@@ -183,7 +183,7 @@ curl -sS -o /dev/null -w '\n匿名会话 HTTP %{http_code}\n' http://127.0.0.1:9
 手工构建默认使用官方 `latest-desktop`，请用 `--pull` 刷新标签。自动回归和发布每轮只解析一次上游最新稳定版，再按该版本的 Desktop 标签和不可变摘要构建。任一步骤找不到镜像、校验失败或发现补丁不兼容，均停止推进。
 
 ```bash
-docker build --pull --progress=plain -t hermes-full:local .
+docker build --pull --platform linux/amd64 --progress=plain -t hermes-full:local .
 python3 -B -m unittest discover -s tests -v
 docker run --rm --network none --user hermes --tmpfs /opt/data:uid=10000,gid=10000 \
   -e TEST_IN_RAM=1 --entrypoint python -i hermes-full:local -Bu - < image/test_tiers.py
@@ -193,29 +193,29 @@ docker run --rm --network none --user hermes --tmpfs /opt/data:uid=10000,gid=100
 
 ## 自动检测、独立审核与发布
 
-[Desktop builds](https://github.com/jinshenganyuci/Docker-Hermes/actions/workflows/desktop.yml) 在 main 更新及每天 UTC 02:17、14:17 运行。定时任务解析最新稳定版，锁定官方 Desktop 多架构摘要。两个标签已经对应当前 main 和相同的上游摘要时跳过。同一上游已有待处理修复 PR 时也会暂停重复提案。
+[Desktop builds](https://github.com/jinshenganyuci/Docker-Hermes/actions/workflows/desktop.yml) 在 main 更新及每天 UTC 02:17、14:17 运行。定时任务解析最新稳定版，锁定官方 Desktop 摘要并确认存在唯一的 Linux AMD64 镜像。最新标签与版本标签指向同一个单架构清单，且平台、提交、上游摘要和功能标签全部匹配时，跳过重建。同一上游已有待处理修复 PR 时也会暂停重复提案。
 
 | 手动模式 | 行为 |
 | --- | --- |
 | `release` | 自动构建、测试、独立 AI 审核。需要修复时走机器人 PR，合并后重新构建并再次审核，最后发布 GHCR |
-| `check` | 检查现有补丁、微信兼容性和双架构镜像，失败即停。无 AI 调用、PR 和发布 |
-| `repair-drill` | 在临时副本里模拟校验值和档位映射错误，真实调用 AI 修复和独立审核，执行双架构完整测试。会产生 API 用量，不创建 PR、不合并、不上传 GHCR |
+| `check` | 检查现有补丁、微信兼容性和AMD64 镜像，失败即停。无 AI 调用、PR 和发布 |
+| `repair-drill` | 在临时副本里模拟校验值和档位映射错误，真实调用 AI 修复和独立审核，执行AMD64 完整测试。会产生 API 用量，不创建 PR、不合并、不上传 GHCR |
 
 手动运行时将 `expected_sha` 和 `expected_desktop` 留空。它们用于自动交接，若提供则必须与当前提交和解析到的完整上游引用同时匹配。
 
-### Debian 单架构发布
+### 可选的 Debian 发布交接
 
 当发布提交在末尾注明 `Debian-AMD64: sha256:<已验证的官方 Desktop 摘要>` 时，工作流仍然先解析上游最新稳定版。推送或手工运行时，若摘要变化就停止。匹配时在两台独立 amd64 运行器分别构建，比较三份补丁文件并执行原有独立审核。常规发布时主构建保留一份 `tested-amd64` 归档。全部检查通过后，由 Debian 下载并核对归档、提交、上游摘要和插件锁，验证镜像后再上传 GHCR，回拉验证通过后再更新版本标签和 `latest`。
 
-定时检查会核对已发布的单架构镜像。后续上游摘要变化或后续提交没有该标记时，继续使用常规双架构流程。
+后续定时检查发现上游摘要变化，或后续提交没有该标记时，由 GitHub Actions 自动发布经过审核的 AMD64 镜像。
 
 ### 自动修复的范围
 
 1. 只有断网预检识别到速度补丁不兼容时才提议修复。AI 收到四份上游文件的速度相关片段、参考补丁、自检用例及筛选过的诊断，返回局部文本替换。它不能修改测试、Dockerfile、工作流或微信代码。下载、依赖安装、完整构建、微信或其他测试失败会阻断后续写入。
-2. 常规流程在原生 Linux amd64 和 arm64 上分别重新生成补丁前后的哈希，运行离线预检、完整镜像构建、216 次模拟 HTTP 请求、冒烟测试和内置 WeChat Native 的发现、Gateway 与模拟投递。微信运行时、前端、定时任务、镜像依赖和 Compose 覆盖安装都使用本轮解析的同一份官方 Desktop 摘要。两个运行器必须交付完全相同的补丁和两份哈希清单。
+2. 自动修复时，两台独立的 Linux AMD64 运行器分别重新生成补丁前后的哈希，运行离线预检、完整镜像构建、216 次模拟 HTTP 请求、冒烟测试和内置 WeChat Native 的发现、Gateway 与模拟投递。微信运行时、前端、定时任务、镜像依赖和 Compose 覆盖安装都使用本轮解析的同一份官方 Desktop 摘要。两个运行器必须交付完全相同的补丁和两份哈希清单。
 3. 仅修复路径会创建同仓 `repair/...` 草稿 PR。通过 `workflow_dispatch` 在该提交显式启动只读检查并等待指定运行通过，避免依赖机器人发出的普通 PR 事件。独立的第二次 AI 请求重新审阅补丁和上游源码。只有明确批准本次候选 SHA-256、问题列表为空才可继续。常规发版同样必须通过 AI 审核。
 4. 只允许本次生成的机器人 PR 自动转正、合并。合并任务重新核对分支、父提交、文件树、三份文件内容、审核摘要和 GitHub 检查。人工 PR 不会被自动合并。GitHub 合并接口只锁定 PR head，合并前复查 main，合并后核对两个父提交、文件树和 main 指针。并发变化可能已生成合并提交，此时停止发版。
-5. 机器人合并后显式派发新的 `release`，锁定合并 SHA 和原上游摘要。它必须重新通过测试和独立审核，且不能递归发起修复。发布任务仅上传已验证的镜像，拉回核对后才合成版本、提交和 `latest` 标签，并校验三个清单及两个平台。父流程成功派发不代表子流程已完成，子流程链接见 Actions 摘要。
+5. 机器人合并后显式派发新的 `release`，锁定合并 SHA 和原上游摘要。它必须重新通过测试和独立审核，且不能递归发起修复。发布任务仅上传已验证的镜像，回拉核对后，将同一份 AMD64 镜像清单用于版本、提交和 `latest` 三个标签，逐一确认摘要与已测试镜像相同。父流程成功派发不代表子流程已完成，子流程链接见 Actions 摘要。
 
 ### 失败与恢复
 

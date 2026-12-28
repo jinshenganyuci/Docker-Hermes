@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 : "${ARCH:?}" "${DESKTOP:?}" "${VERSION:?}" "${DIGEST:?}" "${GITHUB_SHA:?}" "${GITHUB_REPOSITORY:?}" "${RUNNER_TEMP:?}"
-case "$ARCH:$(uname -m)" in amd64:x86_64|arm64:aarch64) ;; *) exit 1;; esac
+[[ "$ARCH:$(uname -m)" == amd64:x86_64 ]] || { echo "Requires native linux/amd64" >&2; exit 1; }
 target="hermes-ci:${ARCH}"
 metadata=()
 # Allow isolated local CI rehearsals without replacing another job's tag.

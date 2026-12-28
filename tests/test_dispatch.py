@@ -72,7 +72,7 @@ class HandoffTest(unittest.TestCase):
                     resolve.main()
                 self.assertFalse(self.out.exists())
 
-    def test_two_architectures_and_repair_state_must_agree(self):
+    def test_two_runners_and_repair_state_must_agree(self):
         here = Path.cwd()
         os.chdir(self.out.parent)
         self.addCleanup(os.chdir, here)

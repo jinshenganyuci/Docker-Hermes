@@ -1,4 +1,4 @@
-"""The Debian handoff may narrow the platform, never the upstream or review checks."""
+"""The Debian handoff may change the publisher, never the upstream or review checks."""
 from contextlib import redirect_stdout
 import hashlib
 from io import StringIO
@@ -27,15 +27,13 @@ class DebianReleaseTests(unittest.TestCase):
                 resolve.debian_release(self.digest, changed, event)
         self.assertFalse(resolve.debian_release(self.digest, changed, 'schedule'))
 
-    def test_single_manifest_must_be_explicit_and_match_the_platform(self):
+    def test_single_manifest_must_match_the_platform(self):
         single = b'{"layers":[{}]}'
-        entries = resolve.published_entries(single, True)
+        entries = resolve.published_entries(single)
         self.assertEqual(entries, {'amd64': 'sha256:' + hashlib.sha256(single).hexdigest()})
-        with self.assertRaises((KeyError, ValueError)):
-            resolve.published_entries(single, False)
         for invalid in (b'{}', b'{"manifests":[]}', b'{"layers":[{}],"manifests":[]}'):
             with self.assertRaises(ValueError):
-                resolve.published_entries(invalid, True)
+                resolve.published_entries(invalid)
         with patch.object(resolve, 'call', return_value=b'{"os":"linux","architecture":"wrong"}'):
             with self.assertRaisesRegex(ValueError, 'Platform mismatch'):
                 resolve.verify_images('repo', entries, 'version', 'rev', self.digest)
@@ -65,7 +63,6 @@ class DebianReleaseTests(unittest.TestCase):
                 resolve.main()
             data = dict(line.split('=', 1) for line in output.getvalue().splitlines())
             self.assertEqual(data['debian_amd64'], 'true')
-            self.assertEqual(data['comparison'], 'amd64-recheck')
             return data['build']
         self.assertEqual(check(), 'false')
         self.assertEqual(check(False), 'true')
@@ -75,11 +72,14 @@ class DebianReleaseTests(unittest.TestCase):
     def test_handoff_archives_only_primary_build_and_keeps_registry_upload_external(self):
         workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/desktop.yml').read_text()
         self.assertIn('trailers:key=Debian-AMD64,valueonly', workflow)
-        self.assertIn("debian_amd64 == 'true' && 'amd64'", workflow)
-        self.assertIn("debian_amd64 == 'true' && 'ubuntu-24.04'", workflow)
+        self.assertIn('variant: [amd64, amd64-recheck]', workflow)
+        self.assertEqual(workflow.count('ARCH: amd64'), 2)
+        self.assertEqual(workflow.count('name: tested-amd64'), 2)
+        for file in (Path(__file__).resolve().parents[1] / '.github/workflows').glob('*.yml'):
+            self.assertNotRegex(file.read_text(), r'arm64|aarch64|ubuntu-[\d.]+-arm')
         freeze = workflow.split('      - name: Freeze the tested image\n')[1].split('\n  verify:')[0]
         self.assertEqual(freeze.count("if: matrix.variant != 'amd64-recheck' && needs.probe.outputs.repair == 'false' && (inputs.mode || 'release') == 'release'"), 2)
-        self.assertIn('name: tested-${{ matrix.arch }}', freeze)
+        self.assertIn('name: tested-amd64', freeze)
         self.assertIn('sha256sum image.tar.gz > SHA256SUMS', freeze)
         for gate in ('stage', 'publish'):
             config = workflow.split('\n  ' + gate + ':\n')[1].split('\n    runs-on:')[0]
@@ -88,4 +88,4 @@ class DebianReleaseTests(unittest.TestCase):
         audit = workflow.split('\n  audit:\n')[1].split('\n  merge:\n')[0]
         self.assertIn('python3 -I -B ci/audit.py', audit)
         self.assertIn('test "$APPROVED" = "$EXPECTED"', audit)
-        self.assertEqual(workflow.count('name: candidate-${{ needs.resolve.outputs.comparison }}'), 2)
+        self.assertEqual(workflow.count('name: candidate-amd64-recheck'), 2)
