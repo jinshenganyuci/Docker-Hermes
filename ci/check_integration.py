@@ -7,10 +7,13 @@ import sys
 def verify(image, log):
     runs = re.findall(r'^Ran (\d+) tests in ', log, re.M)
     gateway = re.findall(r'^PASS: real gateway,.*$', log, re.M)
-    if len(runs) != 1 or int(runs[0]) < 648 or len(gateway) != 1:
+    if len(runs) != 1 or int(runs[0]) < 671 or len(gateway) != 1:
         raise ValueError('Incomplete integration or Gateway suite')
     lines = log.splitlines()
     for marker in (
+        'PASS owner DM native create, paused resume by name and edit without schedule cards',
+        'PASS friend request direct owner notification, no model, no duplicate',
+        'PASS private friend approval, native quote isolation, partial receipt and remark retry',
         'PASS live tool-tail steering with two corrections and PNG in current turn',
         'PASS unconsumed WeChat steer restored once on its own reply ticket',
         'PASS visible failed delivery TG_REJECT_AUTO',
@@ -42,6 +45,12 @@ def verify(image, log):
     # Require evidence from scheduling, steering, updates, quotes and group isolation.
     cases = re.findall(r'^(test_\w+) \(', log, re.M)
     for case in (
+        'test_only_current_authenticated_owner_dm_can_skip_native_schedule_card',
+        'test_model_scheduler_rejects_children_isolated_profiles_and_background_workers',
+        'test_schedule_edit_retains_input_and_concurrency_checks_and_web_card',
+        'test_dm_approval_visible_once_even_after_thinking_or_smart_cap',
+        'test_stale_grant_profile_and_room_are_denied',
+        'test_vision_never_opens_paths_or_speaker_history',
         'test_real_manage_interface_releases_consent_lock_before_phone_lookup',
         'test_stale_proposal_does_not_overwrite_a_concurrent_update_or_deletion',
         'test_verified_108_111_and_future_optional_fields',

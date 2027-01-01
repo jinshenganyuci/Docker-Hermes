@@ -53,6 +53,9 @@ class CompatibilityTests(unittest.TestCase):
 
     def test_rejects_partial_runs_and_unexpected_skips(self):
         markers = (
+            'PASS owner DM native create, paused resume by name and edit without schedule cards',
+            'PASS friend request direct owner notification, no model, no duplicate',
+            'PASS private friend approval, native quote isolation, partial receipt and remark retry',
             'PASS live tool-tail steering with two corrections and PNG in current turn',
             'PASS unconsumed WeChat steer restored once on its own reply ticket',
             'PASS visible failed delivery TG_REJECT_AUTO',
@@ -80,6 +83,12 @@ class CompatibilityTests(unittest.TestCase):
             'PASS owner room schedule cronjob_manage wechat_native:123@chatroom one delayed file to native origin',
         )
         cases = (
+            'test_only_current_authenticated_owner_dm_can_skip_native_schedule_card',
+            'test_model_scheduler_rejects_children_isolated_profiles_and_background_workers',
+            'test_schedule_edit_retains_input_and_concurrency_checks_and_web_card',
+            'test_dm_approval_visible_once_even_after_thinking_or_smart_cap',
+            'test_stale_grant_profile_and_room_are_denied',
+            'test_vision_never_opens_paths_or_speaker_history',
             'test_real_manage_interface_releases_consent_lock_before_phone_lookup',
             'test_stale_proposal_does_not_overwrite_a_concurrent_update_or_deletion',
             'test_verified_108_111_and_future_optional_fields',
@@ -118,13 +127,13 @@ class CompatibilityTests(unittest.TestCase):
             'test_unready_speaker_never_blocks_another_and_revocation_wins',
         )
         evidence = markers + tuple(f'{name} (fixture) ... ok' for name in cases)
-        log = '\n'.join(evidence) + '\nRan 648 tests in 1.3s\n\nOK\nPASS: real gateway, native project filing, slow-turn progress and profile boundaries\n'
+        log = '\n'.join(evidence) + '\nRan 671 tests in 1.3s\n\nOK\nPASS: real gateway, native project filing, slow-turn progress and profile boundaries\n'
         verify('ci:amd64', log)
         for marker in evidence:
             for broken in (log.replace(marker, ''), marker + '\n' + log):
                 with self.subTest(marker=marker), self.assertRaises(ValueError):
                     verify('ci:amd64', broken)
-        for broken in (log.replace('648', '0'), log.replace('648', '647'), log.replace('OK', 'OK (skipped=1)'),
+        for broken in (log.replace('671', '0'), log.replace('671', '670'), log.replace('OK', 'OK (skipped=1)'),
                        log.replace('PASS:', 'FAIL:'), log.replace('native project filing', 'unknown'),
                        log.replace('slow-turn progress', 'unknown'), log + log):
             with self.assertRaises(ValueError):

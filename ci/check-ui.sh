@@ -32,7 +32,7 @@ assert r['success'] and len(cases) == r['numTotalTests'] == r['numPassedTests']
 assert all(test['status'] == 'passed' for test in cases)
 suites = {Path(row['name']).name: row['assertionResults'] for row in r['testResults']}
 expected = {
-    'WechatNative.test.tsx': (44, 'pairing, updates, progress, delivery and groups'),
+    'WechatNative.test.tsx': (45, 'pairing, updates, progress, delivery and groups'),
     'WechatRoomBadge.test.tsx': (5, 'room badge'),
     'WechatRoutine.test.tsx': (4, 'routines'),
 }
@@ -41,6 +41,9 @@ for file, (minimum, label) in expected.items():
     count = len(suites[file])
     assert count >= minimum, (file, count)
     print('PASS', count, 'React', label, 'tests, no skips')
+assert 'refreshes agent names after a friend binding succeeds' in {
+    case['title'] for case in suites['WechatNative.test.tsx']
+}, 'Missing friend binding refresh UI coverage'
 updates = [case for case in suites['WechatNative.test.tsx']
            if 'WeChat Native version management' in case['ancestorTitles']]
 assert len(updates) >= 9, 'Missing plugin update or recovery UI coverage'

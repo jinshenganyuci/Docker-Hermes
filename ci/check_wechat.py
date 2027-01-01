@@ -55,8 +55,8 @@ def main():
                 'test_layers', 'test_projects', 'test_progress', 'test_progress_store',
                 'test_progress_signals', 'test_delivery_policy', 'test_dispatch', 'test_mcp_stdio',
                 'test_proactive', 'test_webctx', 'test_mcp_auth', 'test_cron_tools',
-                'test_access', 'test_favorites', 'test_inbound', 'test_outbound', 'test_phone_media',
-                'test_pump', 'test_update_api', 'test_update_control',
+                'test_access', 'test_applications', 'test_favorites', 'test_inbound', 'test_outbound',
+                'test_phone_media', 'test_pump', 'test_update_api', 'test_update_control',
                 'test_dashboard_groups', 'test_group_access', 'test_group_alist',
                 'test_group_catalog', 'test_group_document', 'test_group_mcp_policy',
                 'test_group_profiles', 'test_group_resources', 'test_group_settings',
@@ -68,7 +68,7 @@ def main():
         assert NativeAdapter.file_new_session is file_new_session
         assert callable(SessionRecoveryMixin._create_session_row) and callable(_project_tree_row)
     suite = unittest.defaultTestLoader.loadTestsFromNames(sorted(selected))
-    minimum = 63 if mode == 'wechat-cron' else 585
+    minimum = 66 if mode == 'wechat-cron' else 605
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful() or result.skipped or result.expectedFailures or result.testsRun < minimum:
         raise SystemExit('Compatibility tests failed, empty or skipped')
